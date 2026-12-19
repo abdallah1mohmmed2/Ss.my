@@ -1,26 +1,16 @@
 name: Build Android APK
 
 on:
+  # Deliberately manual: avoid repeated builds on every source change while
+  # dependencies and the Android packaging path are being validated.
   workflow_dispatch:
-  push:
-    branches:
-      - feature/android-apk-capacitor
-    paths:
-      - 'src/**'
-      - 'public/**'
-      - 'index.html'
-      - 'package.json'
-      - 'bun.lock'
-      - 'vite.config.ts'
-      - 'capacitor.config.ts'
-      - '.github/workflows/android-apk.yml'
 
 permissions:
   contents: read
 
 jobs:
   build-apk:
-    name: Build debug APK
+    name: Audit and build debug APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source
@@ -32,31 +22,71 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
+        id: install
         run: npm install --no-audit --no-fund
 
-      - name: Build web application
+      # Run independent web checks even if another check fails, so one manual
+      # run reports the full set of problems instead of stopping at the first.
+      - name: TypeScript check
+        id: typecheck
+        if: ${{ always() && steps.install.outcome == 'success' }}
+        continue-on-error: true
+        run: npm run typecheck
+
+      - name: Automated core tests
+        id: tests
+        if: ${{ always() && steps.install.outcome == 'success' }}
+        continue-on-error: true
+        run: npm test
+
+      - name: Production web build
+        id: webbuild
+        if: ${{ always() && steps.install.outcome == 'success' }}
+        continue-on-error: true
         run: npm run build
 
-      - name: Add Android platform
-        run: npx cap add android
-
-      - name: Sync Capacitor
-        run: npx cap sync android
-
       - name: Set up Java
+        if: ${{ always() && steps.install.outcome == 'success' && steps.typecheck.outcome == 'success' && steps.tests.outcome == 'success' && steps.webbuild.outcome == 'success' }}
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
+      - name: Add Android platform
+        if: ${{ always() && steps.install.outcome == 'success' && steps.typecheck.outcome == 'success' && steps.tests.outcome == 'success' && steps.webbuild.outcome == 'success' }}
+        run: npx cap add android
+
+      - name: Sync Capacitor
+        if: ${{ always() && steps.install.outcome == 'success' && steps.typecheck.outcome == 'success' && steps.tests.outcome == 'success' && steps.webbuild.outcome == 'success' }}
+        run: npx cap sync android
+
       - name: Build debug APK
+        if: ${{ always() && steps.install.outcome == 'success' && steps.typecheck.outcome == 'success' && steps.tests.outcome == 'success' && steps.webbuild.outcome == 'success' }}
         working-directory: android
         run: ./gradlew assembleDebug
 
       - name: Upload APK artifact
+        if: ${{ success() }}
         uses: actions/upload-artifact@v4
         with:
           name: madrasati-android-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Report audit failures
+        if: ${{ always() }}
+        env:
+          INSTALL_RESULT: ${{ steps.install.outcome }}
+          TYPECHECK_RESULT: ${{ steps.typecheck.outcome }}
+          TEST_RESULT: ${{ steps.tests.outcome }}
+          WEB_BUILD_RESULT: ${{ steps.webbuild.outcome }}
+        run: |
+          echo "Dependency installation: $INSTALL_RESULT"
+          echo "TypeScript check: $TYPECHECK_RESULT"
+          echo "Automated tests: $TEST_RESULT"
+          echo "Production web build: $WEB_BUILD_RESULT"
+          if [ "$INSTALL_RESULT" != "success" ] || [ "$TYPECHECK_RESULT" != "success" ] || [ "$TEST_RESULT" != "success" ] || [ "$WEB_BUILD_RESULT" != "success" ]; then
+            echo "::error::One or more audit checks failed. Review all check logs above."
+            exit 1
+          fi
