@@ -462,6 +462,15 @@ export function filterStudentsForMember(
   return students.filter((s) => allowed.has(s.grade));
 }
 
+export function filterPendingDeletedRecords<T extends { id: string }>(
+  records: T[],
+  pendingDeletedIds: string[]
+): T[] {
+  if (!pendingDeletedIds.length) return records;
+  const pending = new Set(pendingDeletedIds);
+  return records.filter((record) => !pending.has(record.id));
+}
+
 export function filterGradebookRowsForMember<T extends { studentId: string }>(
   rows: T[],
   students: StudentRecord[],

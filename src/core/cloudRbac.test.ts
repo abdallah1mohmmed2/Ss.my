@@ -14,6 +14,7 @@ import {
   encodeRecordForStorage,
   estimateUtf8Bytes,
   filterGradebookRowsForMember,
+  filterPendingDeletedRecords,
   filterStudentsForMember,
   getReadableRecordKeys,
   getWritableRecordKeys,
@@ -258,6 +259,15 @@ test('computes safe deletions, chunks batches, and detects sync conflicts', () =
     }),
     false
   );
+});
+
+test('keeps pending local deletions out of a pulled remote snapshot', () => {
+  const remote = [{ id: 'st_1' }, { id: 'st_2' }, { id: 'st_3' }];
+  assert.deepEqual(filterPendingDeletedRecords(remote, ['st_2']), [
+    { id: 'st_1' },
+    { id: 'st_3' },
+  ]);
+  assert.deepEqual(filterPendingDeletedRecords(remote, []), remote);
 });
 
 test('distinguishes intentional empty-list deletions from accidental local wipe', () => {

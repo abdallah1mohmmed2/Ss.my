@@ -34,6 +34,7 @@ import {
   decodeChunkedRecord,
   encodeRecordForStorage,
   filterStudentsForMember,
+  filterPendingDeletedRecords,
   getReadableRecordKeys,
   getWritableRecordKeys,
   hasSyncConflict,
@@ -1382,13 +1383,17 @@ class CloudSyncService {
       // have been uploaded. Otherwise an unchanged remote revision could resurrect them.
       const pendingStudentDeletes = new Set(meta.pendingDeletedStudentIds);
       const pendingStaffDeletes = new Set(meta.pendingDeletedStaffIds);
-      const fetchedStudents = studentDocs
-        .map((d) => d.data().data as AppState['students'][number])
-        .filter((student) => !pendingStudentDeletes.has(sanitizeCloudId(student.id, 64)));
+      const fetchedStudents = filterPendingDeletedRecords(
+        studentDocs.map((d) => d.data().data as AppState['students'][number]),
+        Array.from(pendingStudentDeletes)
+      );
       const fetchedStaff = staffDocs
         ? staffDocs
-            .map((d) => d.data().data as AppState['staff'][number])
-            .filter((member) => !pendingStaffDeletes.has(sanitizeCloudId(member.id, 64)))
+            .map((d) => d.data().data as AppState['staff'][number]);
+      const filteredStaff = fetchedStaff === null ? null : filterPendingDeletedRecords(
+        fetchedStaff,
+        Array.from(pendingStaffDeletes)
+      )
         : null;
 
       this.isApplyingRemote = true;
@@ -1400,8 +1405,8 @@ class CloudSyncService {
           }
           // Replace with exact paginated remote state (including deletions & empty teacher scopes)
           draft.students = fetchedStudents;
-          if (fetchedStaff !== null) {
-            draft.staff = fetchedStaff;
+          if (filteredStaff !== null) {
+            draft.staff = filteredStaff;
           } else if (activeRole === 'teacher') {
             draft.staff = [];
           }
