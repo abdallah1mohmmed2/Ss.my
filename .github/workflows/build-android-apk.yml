@@ -85,11 +85,11 @@ jobs:
               raise SystemExit("Permanent keystore is missing or empty")
           s = p.read_text()
           signing_block = """
-          // Set signing values through the Android DSL used by the release variant.
+          // Initial Android DSL configuration.
           android {
               signingConfigs {
                   release {
-                      storeFile rootProject.file("app/madrasati-release.jks")
+                      storeFile project.file("madrasati-release.jks")
                       storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
                       keyAlias System.getenv("ANDROID_KEY_ALIAS")
                       keyPassword System.getenv("ANDROID_KEY_PASSWORD")
@@ -97,13 +97,32 @@ jobs:
               }
               buildTypes {
                   release {
-                      signingConfig signingConfigs.release
+                      signingConfig signingConfigs.getByName("release")
                   }
               }
           }
-          if (android.signingConfigs.getByName("release").storeFile == null ||
-              !android.signingConfigs.getByName("release").storeFile.isFile()) {
-              throw new GradleException("Release signing keystore was not assigned or does not exist")
+
+          // Re-apply after every Android plugin has finished configuring variants.
+          afterEvaluate {
+              def releaseSigning = android.signingConfigs.findByName("release")
+              if (releaseSigning == null) {
+                  releaseSigning = android.signingConfigs.create("release")
+              }
+              releaseSigning.storeFile = project.file("madrasati-release.jks")
+              releaseSigning.storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+              releaseSigning.keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+              releaseSigning.keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+
+              def releaseType = android.buildTypes.getByName("release")
+              releaseType.signingConfig = releaseSigning
+
+              def assigned = releaseType.signingConfig
+              println("Release build type signing config: " + assigned?.name)
+              println("Release signing keystore path: " + assigned?.storeFile)
+              if (assigned == null || assigned.storeFile == null ||
+                  !assigned.storeFile.isFile()) {
+                  throw new GradleException("Release build type is not linked to the existing permanent keystore")
+              }
           }
           """
           s += signing_block
