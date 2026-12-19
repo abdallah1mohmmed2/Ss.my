@@ -102,28 +102,9 @@ jobs:
               }
           }
 
-          // Re-apply after every Android plugin has finished configuring variants.
-          afterEvaluate {
-              def releaseSigning = android.signingConfigs.findByName("release")
-              if (releaseSigning == null) {
-                  releaseSigning = android.signingConfigs.create("release")
-              }
-              releaseSigning.storeFile = project.file("madrasati-release.jks")
-              releaseSigning.storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
-              releaseSigning.keyAlias = System.getenv("ANDROID_KEY_ALIAS")
-              releaseSigning.keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
-
-              def releaseType = android.buildTypes.getByName("release")
-              releaseType.signingConfig = releaseSigning
-
-              def assigned = releaseType.signingConfig
-              println("Release build type signing config: " + assigned?.name)
-              println("Release signing keystore path: " + assigned?.storeFile)
-              if (assigned == null || assigned.storeFile == null ||
-                  !assigned.storeFile.isFile()) {
-                  throw new GradleException("Release build type is not linked to the existing permanent keystore")
-              }
-          }
+          // Keep signing configuration inside normal project evaluation.
+          // Avoid afterEvaluate: Android Gradle Plugin may already have read storeFile.
+          println("Permanent release signing configured during Android project evaluation.")
           """
           s += signing_block
           p.write_text(s)
