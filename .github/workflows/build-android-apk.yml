@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - fix/android-sync-security-audit-2026-12-19
 
 jobs:
   build-apk:
