@@ -85,20 +85,28 @@ jobs:
               raise SystemExit("Permanent keystore is missing or empty")
           s = p.read_text()
           signing_block = """
-          // Configure the exact signing object consumed by the Android release variant.
+          // Set signing values through the Android DSL used by the release variant.
           android {
-              def releaseSigning = signingConfigs.findByName("release")
-              if (releaseSigning == null) {
-                  releaseSigning = signingConfigs.create("release")
+              signingConfigs {
+                  release {
+                      storeFile rootProject.file("app/madrasati-release.jks")
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                  }
               }
-              releaseSigning.storeFile = file("@@KEYSTORE_PATH@@")
-              releaseSigning.storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
-              releaseSigning.keyAlias = System.getenv("ANDROID_KEY_ALIAS")
-              releaseSigning.keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
-              buildTypes.getByName("release").signingConfig = releaseSigning
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                  }
+              }
+          }
+          if (android.signingConfigs.getByName("release").storeFile == null ||
+              !android.signingConfigs.getByName("release").storeFile.isFile()) {
+              throw new GradleException("Release signing keystore was not assigned or does not exist")
           }
           """
-          s += signing_block.replace("@@KEYSTORE_PATH@@", str(keystore))
+          s += signing_block
           p.write_text(s)
           print("Keystore exists:", keystore.is_file(), "bytes:", keystore.stat().st_size)
           print("Release signing configuration explicitly assigned to the release variant.")
