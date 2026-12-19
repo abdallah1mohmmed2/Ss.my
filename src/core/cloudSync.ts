@@ -1388,13 +1388,11 @@ class CloudSyncService {
         Array.from(pendingStudentDeletes)
       );
       const fetchedStaff = staffDocs
-        ? staffDocs
-            .map((d) => d.data().data as AppState['staff'][number]);
-      const filteredStaff = fetchedStaff === null ? null : filterPendingDeletedRecords(
-        fetchedStaff,
-        Array.from(pendingStaffDeletes)
-      )
+        ? staffDocs.map((d) => d.data().data as AppState['staff'][number])
         : null;
+      const filteredStaff = fetchedStaff === null
+        ? null
+        : filterPendingDeletedRecords(fetchedStaff, Array.from(pendingStaffDeletes));
 
       this.isApplyingRemote = true;
       try {
