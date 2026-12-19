@@ -1,8 +1,8 @@
 name: Build Android APK
 
 on:
-  # Run only when this workflow definition changes; ordinary app commits do
-  # not start another APK build during the audit/fix cycle.
+  # Manual during the audit/fix cycle; app commits never trigger repeated builds.
+  workflow_dispatch:
   push:
     branches:
       - feature/android-apk-capacitor
@@ -23,14 +23,13 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.12.0
 
       - name: Install dependencies
         id: install
         run: npm install --no-audit --no-fund
 
-      # Run independent web checks even if another check fails, so one manual
-      # run reports the full set of problems instead of stopping at the first.
+      # Run all independent web checks to collect the complete failure set.
       - name: TypeScript check
         id: typecheck
         if: ${{ always() && steps.install.outcome == 'success' }}
@@ -65,12 +64,13 @@ jobs:
         run: npx cap sync android
 
       - name: Build debug APK
+        id: android_build
         if: ${{ always() && steps.install.outcome == 'success' && steps.typecheck.outcome == 'success' && steps.tests.outcome == 'success' && steps.webbuild.outcome == 'success' }}
         working-directory: android
         run: ./gradlew assembleDebug
 
       - name: Upload APK artifact
-        if: ${{ success() }}
+        if: ${{ always() && steps.android_build.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: madrasati-android-debug
@@ -85,12 +85,14 @@ jobs:
           TYPECHECK_RESULT: ${{ steps.typecheck.outcome }}
           TEST_RESULT: ${{ steps.tests.outcome }}
           WEB_BUILD_RESULT: ${{ steps.webbuild.outcome }}
+          ANDROID_BUILD_RESULT: ${{ steps.android_build.outcome }}
         run: |
           echo "Dependency installation: $INSTALL_RESULT"
           echo "TypeScript check: $TYPECHECK_RESULT"
           echo "Automated tests: $TEST_RESULT"
           echo "Production web build: $WEB_BUILD_RESULT"
-          if [ "$INSTALL_RESULT" != "success" ] || [ "$TYPECHECK_RESULT" != "success" ] || [ "$TEST_RESULT" != "success" ] || [ "$WEB_BUILD_RESULT" != "success" ]; then
-            echo "::error::One or more audit checks failed. Review all check logs above."
+          echo "Android build: $ANDROID_BUILD_RESULT"
+          if [ "$INSTALL_RESULT" != "success" ] || [ "$TYPECHECK_RESULT" != "success" ] || [ "$TEST_RESULT" != "success" ] || [ "$WEB_BUILD_RESULT" != "success" ] || [ "$ANDROID_BUILD_RESULT" != "success" ]; then
+            echo "::error::One or more audit/build checks failed. Review the individual step logs."
             exit 1
           fi
