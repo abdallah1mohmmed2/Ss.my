@@ -85,7 +85,7 @@ jobs:
           signing = """
               signingConfigs {
                   release {
-                      storeFile file("madrasati-release.jks")
+                      storeFile new File(projectDir, "madrasati-release.jks")
                       storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
                       keyAlias System.getenv("ANDROID_KEY_ALIAS")
                       keyPassword System.getenv("ANDROID_KEY_PASSWORD")
