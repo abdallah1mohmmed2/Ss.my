@@ -586,6 +586,60 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['payload', 'updatedAt']);
         allow delete: if isVerified() && isValidId(workspaceId) && isValidId(recordKey)
           && (isWorkspaceManager(workspaceId) || isAdmin());
+
+        // Sharded storage for oversized record lists/maps (keeps every doc safely under Firestore's 1 MiB cap)
+        match /shards/{shardId} {
+          allow get: if isValidId(workspaceId) && isValidId(recordKey) && isValidId(shardId)
+            && canReadRecordKey(workspaceId, recordKey);
+          allow list: if isVerified() && canReadRecordKey(workspaceId, recordKey);
+          allow create: if isVerified() && isValidId(workspaceId) && isValidId(recordKey) && isValidId(shardId)
+            && incoming().ownerId == wsOwnerId(workspaceId)
+            && incoming().kind == recordKey
+            && incoming().partIndex is int && incoming().partIndex >= 0 && incoming().partIndex <= 500
+            && incoming().payload is map
+            && incoming().updatedAt == request.time
+            && incoming().keys().hasAll(['ownerId', 'kind', 'partIndex', 'payload', 'updatedAt'])
+            && incoming().keys().hasOnly(['ownerId', 'kind', 'partIndex', 'payload', 'updatedAt'])
+            && canWriteRecordKey(workspaceId, recordKey);
+          allow update: if isVerified() && isValidId(workspaceId) && isValidId(recordKey) && isValidId(shardId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().kind == existing().kind
+            && incoming().partIndex is int && incoming().partIndex >= 0 && incoming().partIndex <= 500
+            && incoming().payload is map
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['partIndex', 'payload', 'updatedAt'])
+            && canWriteRecordKey(workspaceId, recordKey);
+          allow delete: if isVerified() && isValidId(workspaceId) && isValidId(recordKey) && isValidId(shardId)
+            && canWriteRecordKey(workspaceId, recordKey);
+        }
+      }
+
+      // Workspace-wide monotonic revision clock (writable by all active members so teacher/staff edits trigger conflict detection)
+      match /syncState/{docId} {
+        allow get: if isValidId(workspaceId) && docId == 'clock' && (
+          isAdmin() || isWorkspaceOwner(workspaceId) || isActiveMember(workspaceId)
+        );
+        allow create: if isVerified() && isValidId(workspaceId) && docId == 'clock'
+          && (isAdmin() || isWorkspaceOwner(workspaceId) || isActiveMember(workspaceId))
+          && incoming().ownerId == wsOwnerId(workspaceId)
+          && incoming().revision is int && incoming().revision >= 1
+          && incoming().lastEditorUid == request.auth.uid
+          && isValidRole(incoming().lastEditorRole)
+          && (isWorkspaceOwner(workspaceId) || isAdmin() || incoming().lastEditorRole == activeRole(workspaceId))
+          && incoming().updatedAt == request.time
+          && incoming().keys().hasAll(['ownerId', 'revision', 'lastEditorUid', 'lastEditorRole', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'revision', 'lastEditorUid', 'lastEditorRole', 'updatedAt']);
+        allow update: if isVerified() && isValidId(workspaceId) && docId == 'clock'
+          && (isAdmin() || isWorkspaceOwner(workspaceId) || isActiveMember(workspaceId))
+          && incoming().ownerId == existing().ownerId
+          && incoming().revision is int && incoming().revision == existing().revision + 1
+          && incoming().lastEditorUid == request.auth.uid
+          && isValidRole(incoming().lastEditorRole)
+          && (isWorkspaceOwner(workspaceId) || isAdmin() || incoming().lastEditorRole == activeRole(workspaceId))
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['revision', 'lastEditorUid', 'lastEditorRole', 'updatedAt']);
+        allow delete: if isVerified() && isValidId(workspaceId) && docId == 'clock'
+          && (isWorkspaceOwner(workspaceId) || isAdmin());
       }
 
       // Lazy-loaded compressed cloud attachments (certificate templates, archive scans, student photos)

@@ -524,6 +524,27 @@ export function computeDeletedIds(
   return previousSyncedIds.filter((id) => !currentSet.has(id));
 }
 
+export function computeEffectiveDeletions(input: {
+  previousSyncedIds: string[];
+  currentLocalIds: string[];
+  explicitDeletedIds: string[];
+}): string[] {
+  const currentSet = new Set(input.currentLocalIds);
+  const explicitSet = new Set(input.explicitDeletedIds.filter((id) => !currentSet.has(id)));
+
+  // If local list is empty, only delete IDs that were explicitly removed by the user.
+  // An unexpected empty list without explicit tombstones will NOT wipe the cloud collection.
+  if (!input.currentLocalIds.length) {
+    return Array.from(explicitSet);
+  }
+
+  const inferred = computeDeletedIds(input.previousSyncedIds, input.currentLocalIds);
+  for (const id of inferred) {
+    explicitSet.add(id);
+  }
+  return Array.from(explicitSet);
+}
+
 export function chunkArray<T>(items: T[], chunkSize: number): T[][] {
   if (chunkSize <= 0) return [items];
   const out: T[][] = [];
@@ -537,9 +558,216 @@ export function hasSyncConflict(input: {
   localDirty: boolean;
   lastPulledRemoteMs: number;
   remoteUpdatedAtMs: number;
+  lastPulledRevision?: number;
+  remoteRevision?: number;
 }): boolean {
   if (!input.localDirty) return false;
+  if (
+    typeof input.remoteRevision === 'number' &&
+    input.remoteRevision > 0 &&
+    typeof input.lastPulledRevision === 'number'
+  ) {
+    if (input.remoteRevision > input.lastPulledRevision) return true;
+    if (input.remoteRevision === input.lastPulledRevision && input.lastPulledRevision > 0) {
+      return false;
+    }
+  }
   if (!input.remoteUpdatedAtMs) return false;
   return input.remoteUpdatedAtMs > input.lastPulledRemoteMs;
 }
+
+export const RECORD_CHUNK_TARGET_BYTES = 450_000;
+export const RECORD_HARD_WARN_BYTES = 900_000;
+
+export interface ChunkedRecordManifest {
+  chunked: true;
+  format: 'list' | 'map';
+  chunkCount: number;
+  totalBytes: number;
+}
+
+export interface RecordShardPayload {
+  partIndex: number;
+  items?: unknown[];
+  entries?: Array<[string, unknown]>;
+}
+
+export function estimateUtf8Bytes(input: unknown): number {
+  const str = typeof input === 'string' ? input : JSON.stringify(input) ?? '';
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      i += 1;
+      bytes += 4;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function isChunkedRecordManifest(payload: unknown): payload is ChunkedRecordManifest {
+  if (!payload || typeof payload !== 'object') return false;
+  const p = payload as Partial<ChunkedRecordManifest>;
+  return (
+    p.chunked === true &&
+    (p.format === 'list' || p.format === 'map') &&
+    typeof p.chunkCount === 'number' &&
+    Number.isInteger(p.chunkCount) &&
+    p.chunkCount >= 0
+  );
+}
+
+export function buildRecordShardId(index: number): string {
+  return `part_${String(index).padStart(4, '0')}`;
+}
+
+export function encodeRecordForStorage(
+  value: unknown,
+  format: 'list' | 'map',
+  targetBytes = RECORD_CHUNK_TARGET_BYTES
+): {
+  chunked: false;
+  payload: { items?: unknown[]; data?: Record<string, unknown> };
+  totalBytes: number;
+} | {
+  chunked: true;
+  manifest: ChunkedRecordManifest;
+  shards: RecordShardPayload[];
+} {
+  const wrapped =
+    format === 'list'
+      ? { items: Array.isArray(value) ? value : [] }
+      : { data: value && typeof value === 'object' ? (value as Record<string, unknown>) : {} };
+  const totalBytes = estimateUtf8Bytes(wrapped);
+
+  if (totalBytes <= targetBytes) {
+    return {
+      chunked: false,
+      payload: wrapped,
+      totalBytes,
+    };
+  }
+
+  const shards: RecordShardPayload[] = [];
+
+  if (format === 'list') {
+    const items = Array.isArray(value) ? value : [];
+    let current: unknown[] = [];
+    let currentBytes = 2; // []
+    for (const item of items) {
+      const itemBytes = estimateUtf8Bytes(item) + 1;
+      if (current.length > 0 && currentBytes + itemBytes > targetBytes) {
+        shards.push({ partIndex: shards.length, items: current });
+        current = [item];
+        currentBytes = 2 + itemBytes;
+      } else {
+        current.push(item);
+        currentBytes += itemBytes;
+      }
+    }
+    if (current.length > 0 || shards.length === 0) {
+      shards.push({ partIndex: shards.length, items: current });
+    }
+  } else {
+    const entries =
+      value && typeof value === 'object'
+        ? Object.entries(value as Record<string, unknown>)
+        : [];
+    let current: Array<[string, unknown]> = [];
+    let currentBytes = 2;
+    for (const entry of entries) {
+      const entryBytes = estimateUtf8Bytes(entry) + 1;
+      if (current.length > 0 && currentBytes + entryBytes > targetBytes) {
+        shards.push({ partIndex: shards.length, entries: current });
+        current = [entry];
+        currentBytes = 2 + entryBytes;
+      } else {
+        current.push(entry);
+        currentBytes += entryBytes;
+      }
+    }
+    if (current.length > 0 || shards.length === 0) {
+      shards.push({ partIndex: shards.length, entries: current });
+    }
+  }
+
+  return {
+    chunked: true,
+    manifest: {
+      chunked: true,
+      format,
+      chunkCount: shards.length,
+      totalBytes,
+    },
+    shards,
+  };
+}
+
+export function decodeChunkedRecord(
+  manifest: ChunkedRecordManifest,
+  shards: RecordShardPayload[]
+): unknown[] | Record<string, unknown> {
+  const ordered = [...shards].sort((a, b) => a.partIndex - b.partIndex);
+  if (manifest.format === 'list') {
+    const out: unknown[] = [];
+    for (const shard of ordered) {
+      if (Array.isArray(shard.items)) {
+        out.push(...shard.items);
+      }
+    }
+    return out;
+  }
+  const out: Record<string, unknown> = {};
+  for (const shard of ordered) {
+    if (Array.isArray(shard.entries)) {
+      for (const pair of shard.entries) {
+        if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string') {
+          out[pair[0]] = pair[1];
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function nextRetryDelayMs(attempt: number): number | null {
+  const delays = [5_000, 15_000, 45_000, 90_000, 120_000];
+  if (attempt < 0 || attempt >= delays.length) return null;
+  return delays[attempt];
+}
+
+export function isRetryableSyncError(error: unknown): boolean {
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+
+  if (
+    code.includes('permission-denied') ||
+    code.includes('unauthenticated') ||
+    code.includes('invalid-argument')
+  ) {
+    return false;
+  }
+  return (
+    code.includes('unavailable') ||
+    code.includes('deadline-exceeded') ||
+    code.includes('resource-exhausted') ||
+    code.includes('aborted') ||
+    code.includes('internal') ||
+    msg.includes('network') ||
+    msg.includes('offline') ||
+    msg.includes('timeout') ||
+    msg.includes('fetch') ||
+    msg.includes('unavailable')
+  );
+}
+
 

@@ -4,15 +4,23 @@ import {
   buildInviteCode,
   buildInviteId,
   buildInviteJoinUrl,
+  buildRecordShardId,
   canAccessRouteForCloudRole,
   chunkArray,
   cloudRoleToAppRole,
   computeDeletedIds,
+  computeEffectiveDeletions,
+  decodeChunkedRecord,
+  encodeRecordForStorage,
+  estimateUtf8Bytes,
   filterGradebookRowsForMember,
   filterStudentsForMember,
   getReadableRecordKeys,
   getWritableRecordKeys,
   hasSyncConflict,
+  isChunkedRecordManifest,
+  isRetryableSyncError,
+  nextRetryDelayMs,
   parseInviteCode,
   resolveCloudAccessState,
   validateInvitePayload,
@@ -229,4 +237,115 @@ test('computes safe deletions, chunks batches, and detects sync conflicts', () =
     hasSyncConflict({ localDirty: true, lastPulledRemoteMs: 100, remoteUpdatedAtMs: 250 }),
     true
   );
+  // Detects teacher/member edits via monotonic revision even if workspace updatedAtMs stayed unchanged
+  assert.equal(
+    hasSyncConflict({
+      localDirty: true,
+      lastPulledRemoteMs: 100,
+      remoteUpdatedAtMs: 100,
+      lastPulledRevision: 3,
+      remoteRevision: 4,
+    }),
+    true
+  );
+  assert.equal(
+    hasSyncConflict({
+      localDirty: true,
+      lastPulledRemoteMs: 100,
+      remoteUpdatedAtMs: 250,
+      lastPulledRevision: 4,
+      remoteRevision: 4,
+    }),
+    false
+  );
 });
+
+test('distinguishes intentional empty-list deletions from accidental local wipe', () => {
+  // Accidental empty local state with NO explicit tombstones -> MUST NOT wipe cloud
+  assert.deepEqual(
+    computeEffectiveDeletions({
+      previousSyncedIds: ['st_1', 'st_2', 'st_3'],
+      currentLocalIds: [],
+      explicitDeletedIds: [],
+    }),
+    []
+  );
+
+  // Intentional deletion of ALL records with explicit tombstones -> MUST propagate deletions
+  assert.deepEqual(
+    computeEffectiveDeletions({
+      previousSyncedIds: ['st_1', 'st_2'],
+      currentLocalIds: [],
+      explicitDeletedIds: ['st_1', 'st_2'],
+    }),
+    ['st_1', 'st_2']
+  );
+
+  // Re-added ID present in currentLocalIds must NOT be deleted even if previously tombstoned
+  assert.deepEqual(
+    computeEffectiveDeletions({
+      previousSyncedIds: ['st_1', 'st_2'],
+      currentLocalIds: ['st_1'],
+      explicitDeletedIds: ['st_1', 'st_3'],
+    }).sort(),
+    ['st_2', 'st_3']
+  );
+});
+
+test('estimates Arabic UTF-8 bytes and transparently shards/reassembles large list & map records', () => {
+  const arabicText = 'مدرسة';
+  assert.ok(estimateUtf8Bytes(arabicText) > arabicText.length);
+  assert.equal(buildRecordShardId(0), 'part_0000');
+  assert.equal(buildRecordShardId(12), 'part_0012');
+
+  // Small list stays single-doc
+  const smallList = [{ id: 1, name: 'عمر' }];
+  const smallEncoded = encodeRecordForStorage(smallList, 'list', 5000);
+  assert.equal(smallEncoded.chunked, false);
+
+  // Oversized list splits and decodes losslessly
+  const bigList = Array.from({ length: 40 }, (_, i) => ({
+    id: `row_${i}`,
+    student: `طالب رقم ${i} - سجل درجات مفصل`,
+    note: 'ملاحظة طويلة للتحقق من تقسيم المستندات في Firestore بأمان',
+  }));
+  const listEncoded = encodeRecordForStorage(bigList, 'list', 1200);
+  assert.equal(listEncoded.chunked, true);
+  if (listEncoded.chunked) {
+    assert.ok(listEncoded.shards.length > 1);
+    assert.equal(isChunkedRecordManifest(listEncoded.manifest), true);
+    const decoded = decodeChunkedRecord(listEncoded.manifest, listEncoded.shards);
+    assert.deepEqual(decoded, bigList);
+  }
+
+  // Oversized map splits and decodes losslessly
+  const bigMap: Record<string, { status: string; note: string }> = {};
+  for (let i = 0; i < 35; i++) {
+    bigMap[`2026-12-${String(i + 1).padStart(2, '0')}_ST-${i}`] = {
+      status: 'حاضر',
+      note: 'سجل حضور وتفاصيل ملاحظات يومية طويلة بالعربية',
+    };
+  }
+  const mapEncoded = encodeRecordForStorage(bigMap, 'map', 1200);
+  assert.equal(mapEncoded.chunked, true);
+  if (mapEncoded.chunked) {
+    assert.ok(mapEncoded.shards.length > 1);
+    const decodedMap = decodeChunkedRecord(mapEncoded.manifest, mapEncoded.shards);
+    assert.deepEqual(decodedMap, bigMap);
+  }
+});
+
+test('computes exponential reconnect backoff and classifies retryable sync errors', () => {
+  assert.equal(nextRetryDelayMs(0), 5_000);
+  assert.equal(nextRetryDelayMs(1), 15_000);
+  assert.equal(nextRetryDelayMs(2), 45_000);
+  assert.equal(nextRetryDelayMs(3), 90_000);
+  assert.equal(nextRetryDelayMs(4), 120_000);
+  assert.equal(nextRetryDelayMs(5), null);
+
+  assert.equal(isRetryableSyncError({ code: 'unavailable', message: 'offline' }), true);
+  assert.equal(isRetryableSyncError(new Error('Network request failed')), true);
+  assert.equal(isRetryableSyncError({ code: 'permission-denied', message: 'Missing permissions' }), false);
+  assert.equal(isRetryableSyncError({ code: 'unauthenticated', message: 'Sign in required' }), false);
+});
+

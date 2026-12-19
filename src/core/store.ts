@@ -1557,6 +1557,11 @@ class UnifiedSchoolStore {
   private activeStorageKey: string = STORAGE_KEY;
   state: AppState = loadState(STORAGE_KEY);
   private listeners = new Set<Listener>();
+  private deletionListener: ((kind: 'student' | 'staff', ids: string[]) => void) | null = null;
+
+  setDeletionListener(fn: ((kind: 'student' | 'staff', ids: string[]) => void) | null) {
+    this.deletionListener = fn;
+  }
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn);
@@ -1650,7 +1655,29 @@ class UnifiedSchoolStore {
   }
 
   update(mutator: (draft: AppState) => void) {
+    const prevStudentIds = this.deletionListener
+      ? this.state.students.map((st) => st.id)
+      : null;
+    const prevStaffIds = this.deletionListener
+      ? this.state.staff.map((m) => m.id)
+      : null;
+
     mutator(this.state);
+
+    if (this.deletionListener && prevStudentIds && prevStaffIds) {
+      const nextStudentSet = new Set(this.state.students.map((st) => st.id));
+      const removedStudents = prevStudentIds.filter((id) => !nextStudentSet.has(id));
+      if (removedStudents.length > 0) {
+        this.deletionListener('student', removedStudents);
+      }
+
+      const nextStaffSet = new Set(this.state.staff.map((m) => m.id));
+      const removedStaff = prevStaffIds.filter((id) => !nextStaffSet.has(id));
+      if (removedStaff.length > 0) {
+        this.deletionListener('staff', removedStaff);
+      }
+    }
+
     if (this.state.isOffline) {
       this.state.offlineQueueCount++;
     }

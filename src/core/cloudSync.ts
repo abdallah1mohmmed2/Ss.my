@@ -12,6 +12,7 @@ import {
   getDocs,
   limit,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   startAfter,
@@ -26,13 +27,19 @@ import {
   CLOUD_RECORD_MAP_KEYS,
   CLOUD_ROLE_META,
   buildInviteId,
+  buildRecordShardId,
   chunkArray,
   cloudRoleToAppRole,
-  computeDeletedIds,
+  computeEffectiveDeletions,
+  decodeChunkedRecord,
+  encodeRecordForStorage,
   filterStudentsForMember,
   getReadableRecordKeys,
   getWritableRecordKeys,
   hasSyncConflict,
+  isChunkedRecordManifest,
+  isRetryableSyncError,
+  nextRetryDelayMs,
   normalizeInviteEmail,
   parseInviteCode,
   resolveCloudAccessState,
@@ -44,6 +51,7 @@ import {
   type CloudMemberRole,
   type CloudMemberStatus,
   type MemberIndexRecord,
+  type RecordShardPayload,
 } from './cloudRbac';
 import { auth, db, googleProvider } from './firebase';
 import { store, type AppState } from './store';
@@ -53,6 +61,7 @@ export type CloudSyncStatus = 'signed_out' | 'idle' | 'syncing' | 'synced' | 'er
 export interface SyncConflictInfo {
   workspaceId: string;
   remoteUpdatedAtMs: number;
+  remoteRevision: number;
   localDirtyAtMs: number;
 }
 
@@ -84,10 +93,19 @@ export interface CloudAuthSnapshot {
 
 interface WorkspaceSyncMeta {
   lastPulledRemoteMs: number;
+  lastPulledRevision: number;
   localDirty: boolean;
   localDirtyAtMs: number;
   lastSyncedStudentIds: string[];
   lastSyncedStaffIds: string[];
+  pendingDeletedStudentIds: string[];
+  pendingDeletedStaffIds: string[];
+  recordChunkCounts: Record<string, number>;
+  cachedRole?: CloudMemberRole;
+  cachedIsOwner?: boolean;
+  cachedDisplayName?: string;
+  cachedAssignedGrades?: string[];
+  cachedAssignedSubjects?: string[];
 }
 
 const BOOTSTRAP_ADMIN_EMAIL = 'mohmmed1abdallah2@gmail.com';
@@ -106,10 +124,14 @@ function buildSyncMetaKey(uid: string, workspaceId: string): string {
 function readSyncMeta(uid: string, workspaceId: string): WorkspaceSyncMeta {
   const empty: WorkspaceSyncMeta = {
     lastPulledRemoteMs: 0,
+    lastPulledRevision: 0,
     localDirty: false,
     localDirtyAtMs: 0,
     lastSyncedStudentIds: [],
     lastSyncedStaffIds: [],
+    pendingDeletedStudentIds: [],
+    pendingDeletedStaffIds: [],
+    recordChunkCounts: {},
   };
   try {
     if (typeof window === 'undefined' || !window.localStorage) return empty;
@@ -118,6 +140,7 @@ function readSyncMeta(uid: string, workspaceId: string): WorkspaceSyncMeta {
     const parsed = JSON.parse(raw) as Partial<WorkspaceSyncMeta>;
     return {
       lastPulledRemoteMs: Number(parsed.lastPulledRemoteMs || 0),
+      lastPulledRevision: Number(parsed.lastPulledRevision || 0),
       localDirty: Boolean(parsed.localDirty),
       localDirtyAtMs: Number(parsed.localDirtyAtMs || 0),
       lastSyncedStudentIds: Array.isArray(parsed.lastSyncedStudentIds)
@@ -126,6 +149,25 @@ function readSyncMeta(uid: string, workspaceId: string): WorkspaceSyncMeta {
       lastSyncedStaffIds: Array.isArray(parsed.lastSyncedStaffIds)
         ? parsed.lastSyncedStaffIds.map(String)
         : [],
+      pendingDeletedStudentIds: Array.isArray(parsed.pendingDeletedStudentIds)
+        ? parsed.pendingDeletedStudentIds.map(String)
+        : [],
+      pendingDeletedStaffIds: Array.isArray(parsed.pendingDeletedStaffIds)
+        ? parsed.pendingDeletedStaffIds.map(String)
+        : [],
+      recordChunkCounts:
+        parsed.recordChunkCounts && typeof parsed.recordChunkCounts === 'object'
+          ? (parsed.recordChunkCounts as Record<string, number>)
+          : {},
+      cachedRole: parsed.cachedRole,
+      cachedIsOwner: typeof parsed.cachedIsOwner === 'boolean' ? parsed.cachedIsOwner : undefined,
+      cachedDisplayName: typeof parsed.cachedDisplayName === 'string' ? parsed.cachedDisplayName : undefined,
+      cachedAssignedGrades: Array.isArray(parsed.cachedAssignedGrades)
+        ? parsed.cachedAssignedGrades.map(String)
+        : undefined,
+      cachedAssignedSubjects: Array.isArray(parsed.cachedAssignedSubjects)
+        ? parsed.cachedAssignedSubjects.map(String)
+        : undefined,
     };
   } catch {
     return empty;
@@ -250,6 +292,135 @@ async function commitOperationsInChunks(ops: BatchOp[]): Promise<void> {
   }
 }
 
+async function readRemoteClock(workspaceId: string): Promise<{ revision: number; updatedAtMs: number }> {
+  try {
+    const clockSnap = await getDoc(doc(db, 'workspaces', workspaceId, 'syncState', 'clock'));
+    if (!clockSnap.exists()) return { revision: 0, updatedAtMs: 0 };
+    const data = clockSnap.data();
+    return {
+      revision: Number(data?.revision || 0),
+      updatedAtMs: timestampToMs(data?.updatedAt),
+    };
+  } catch {
+    return { revision: 0, updatedAtMs: 0 };
+  }
+}
+
+async function readRecordPayload(
+  workspaceId: string,
+  key: string
+): Promise<{ exists: boolean; format: 'list' | 'map' | null; value: unknown; chunkCount: number }> {
+  const recSnap = await getDoc(doc(db, 'workspaces', workspaceId, 'records', key));
+  if (!recSnap.exists()) {
+    return { exists: false, format: null, value: undefined, chunkCount: 0 };
+  }
+  const payload = recSnap.data()?.payload as Record<string, unknown> | undefined;
+  if (!payload || typeof payload !== 'object') {
+    return { exists: false, format: null, value: undefined, chunkCount: 0 };
+  }
+  if (isChunkedRecordManifest(payload)) {
+    const shardDocs = await fetchAllDocsPaginated([
+      'workspaces',
+      workspaceId,
+      'records',
+      key,
+      'shards',
+    ]);
+    const shards: RecordShardPayload[] = shardDocs.map((d) => {
+      const sd = d.data();
+      const sp = (sd?.payload || {}) as Record<string, unknown>;
+      return {
+        partIndex: Number(sd?.partIndex ?? 0),
+        items: Array.isArray(sp.items) ? sp.items : undefined,
+        entries: Array.isArray(sp.entries) ? (sp.entries as Array<[string, unknown]>) : undefined,
+      };
+    });
+    const decoded = decodeChunkedRecord(payload, shards);
+    return {
+      exists: true,
+      format: payload.format,
+      value: decoded,
+      chunkCount: payload.chunkCount,
+    };
+  }
+  if (Array.isArray(payload.items)) {
+    return { exists: true, format: 'list', value: payload.items, chunkCount: 0 };
+  }
+  if (payload.data && typeof payload.data === 'object') {
+    return { exists: true, format: 'map', value: payload.data, chunkCount: 0 };
+  }
+  return { exists: false, format: null, value: undefined, chunkCount: 0 };
+}
+
+function buildRecordWriteOps(input: {
+  wsOwnerId: string;
+  workspaceId: string;
+  key: string;
+  format: 'list' | 'map';
+  value: unknown;
+  previousChunkCount: number;
+}): { ops: BatchOp[]; nextChunkCount: number } {
+  const { wsOwnerId, workspaceId, key, format, value, previousChunkCount } = input;
+  const cleaned = stripUndefinedDeep(value);
+  const encoded = encodeRecordForStorage(cleaned, format);
+  const recRef = doc(db, 'workspaces', workspaceId, 'records', key);
+  const ops: BatchOp[] = [];
+
+  if (!encoded.chunked) {
+    ops.push((b) =>
+      b.set(recRef, {
+        ownerId: wsOwnerId,
+        kind: key,
+        payload: encoded.payload,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    // Clean up any stale shards if this record shrank back under the threshold
+    for (let i = 0; i < previousChunkCount; i++) {
+      const shardRef = doc(db, 'workspaces', workspaceId, 'records', key, 'shards', buildRecordShardId(i));
+      ops.push((b) => b.delete(shardRef));
+    }
+    return { ops, nextChunkCount: 0 };
+  }
+
+  for (const shard of encoded.shards) {
+    const shardRef = doc(
+      db,
+      'workspaces',
+      workspaceId,
+      'records',
+      key,
+      'shards',
+      buildRecordShardId(shard.partIndex)
+    );
+    const shardPayload =
+      format === 'list' ? { items: shard.items || [] } : { entries: shard.entries || [] };
+    ops.push((b) =>
+      b.set(shardRef, {
+        ownerId: wsOwnerId,
+        kind: key,
+        partIndex: shard.partIndex,
+        payload: shardPayload,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
+  ops.push((b) =>
+    b.set(recRef, {
+      ownerId: wsOwnerId,
+      kind: key,
+      payload: encoded.manifest,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  // Remove trailing unused shards if chunk count shrank
+  for (let i = encoded.manifest.chunkCount; i < previousChunkCount; i++) {
+    const shardRef = doc(db, 'workspaces', workspaceId, 'records', key, 'shards', buildRecordShardId(i));
+    ops.push((b) => b.delete(shardRef));
+  }
+  return { ops, nextChunkCount: encoded.manifest.chunkCount };
+}
+
 type CloudListener = (snap: CloudAuthSnapshot) => void;
 
 class CloudSyncService {
@@ -281,6 +452,8 @@ class CloudSyncService {
 
   private listeners = new Set<CloudListener>();
   private debounceTimer: number | null = null;
+  private retryTimer: number | null = null;
+  private retryAttempt = 0;
   private isApplyingRemote = false;
   private initialized = false;
 
@@ -319,16 +492,137 @@ class CloudSyncService {
     return sanitizeCloudId(`ws_${uid}`);
   }
 
+  private clearTimers() {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.retryTimer !== null) {
+      window.clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleRetry() {
+    if (this.retryTimer !== null) return;
+    if (!navigator.onLine) return;
+    const delay = nextRetryDelayMs(this.retryAttempt);
+    if (delay === null) return;
+    this.retryAttempt += 1;
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = null;
+      if (!navigator.onLine || this.snapshot.accessState !== 'ready' || this.snapshot.syncConflict) {
+        return;
+      }
+      void this.pushWorkspace();
+    }, delay);
+  }
+
+  private async handleReconnect() {
+    const user = this.snapshot.user;
+    if (!user || !user.emailVerified) return;
+    this.retryAttempt = 0;
+    this.clearTimers();
+
+    if (!this.snapshot.workspaceId || this.snapshot.accessState !== 'ready') {
+      await this.refreshSessionAccess(user);
+      return;
+    }
+
+    const uid = sanitizeCloudId(user.uid, 128);
+    const wsId = this.snapshot.workspaceId;
+    const meta = readSyncMeta(uid, wsId);
+
+    try {
+      const [wsSnap, clock] = await Promise.all([
+        getDoc(doc(db, 'workspaces', wsId)),
+        readRemoteClock(wsId),
+      ]);
+      const wsUpdatedMs = wsSnap.exists() ? timestampToMs(wsSnap.data()?.updatedAt) : 0;
+      const remoteUpdatedAtMs = Math.max(clock.updatedAtMs, wsUpdatedMs);
+      const remoteRevision = clock.revision;
+
+      if (
+        meta.localDirty &&
+        hasSyncConflict({
+          localDirty: meta.localDirty,
+          lastPulledRemoteMs: meta.lastPulledRemoteMs,
+          remoteUpdatedAtMs,
+          lastPulledRevision: meta.lastPulledRevision,
+          remoteRevision,
+        })
+      ) {
+        this.snapshot.syncConflict = {
+          workspaceId: wsId,
+          remoteUpdatedAtMs,
+          remoteRevision,
+          localDirtyAtMs: meta.localDirtyAtMs,
+        };
+        this.snapshot.status = 'conflict';
+        this.emit();
+        return;
+      }
+
+      if (meta.localDirty) {
+        await this.pushWorkspace();
+      } else if (
+        (remoteRevision > 0 && remoteRevision > meta.lastPulledRevision) ||
+        remoteUpdatedAtMs > meta.lastPulledRemoteMs
+      ) {
+        await this.pullWorkspace(wsId);
+      } else {
+        this.snapshot.status = 'synced';
+        this.emit();
+      }
+    } catch {
+      this.scheduleRetry();
+    }
+  }
+
   init() {
     if (this.initialized || typeof window === 'undefined') return;
     this.initialized = true;
     this.snapshot.pendingUrlInvite = readJoinParamFromUrl();
 
-    onAuthStateChanged(auth, async (user) => {
-      if (this.debounceTimer !== null) {
-        window.clearTimeout(this.debounceTimer);
-        this.debounceTimer = null;
+    // Track explicit student/staff deletions even when resulting list becomes empty
+    store.setDeletionListener((kind, ids) => {
+      if (this.isApplyingRemote) return;
+      const user = this.snapshot.user;
+      const wsId = this.snapshot.workspaceId;
+      if (!user || !user.emailVerified || this.snapshot.accessState !== 'ready' || !wsId) return;
+
+      const uid = sanitizeCloudId(user.uid, 128);
+      const meta = readSyncMeta(uid, wsId);
+      const cleanIds = ids.map((id) => sanitizeCloudId(id, 64));
+      if (kind === 'student') {
+        meta.pendingDeletedStudentIds = Array.from(
+          new Set([...meta.pendingDeletedStudentIds, ...cleanIds])
+        );
+      } else {
+        meta.pendingDeletedStaffIds = Array.from(
+          new Set([...meta.pendingDeletedStaffIds, ...cleanIds])
+        );
       }
+      meta.localDirty = true;
+      meta.localDirtyAtMs = Date.now();
+      writeSyncMeta(uid, wsId, meta);
+    });
+
+    window.addEventListener('offline', () => {
+      this.clearTimers();
+      if (this.snapshot.user) {
+        this.snapshot.status = 'offline';
+        this.emit();
+      }
+    });
+
+    window.addEventListener('online', () => {
+      void this.handleReconnect();
+    });
+
+    onAuthStateChanged(auth, async (user) => {
+      this.clearTimers();
+      this.retryAttempt = 0;
 
       if (!user) {
         // Never delete local data on sign-out — just switch back safely to legacy local scope
@@ -400,9 +694,13 @@ class CloudSyncService {
       if (user.emailVerified && navigator.onLine) {
         await this.refreshSessionAccess(user);
       } else if (user.emailVerified && !navigator.onLine) {
-        // Offline resume: if user previously used a workspace on this device, allow local work
+        // Offline resume: restore saved workspace scope AND cached role/class scope for safe offline work
         const saved = readSavedWorkspaceId(user.uid);
         if (saved && store.hasStoredScope(`${user.uid}_${saved}`)) {
+          const meta = readSyncMeta(sanitizeCloudId(user.uid, 128), saved);
+          const cachedIsOwner = meta.cachedIsOwner ?? saved === this.ownWorkspaceIdFor(user.uid);
+          const cachedRole: CloudMemberRole = cachedIsOwner ? 'principal' : meta.cachedRole || 'teacher';
+
           this.isApplyingRemote = true;
           try {
             store.switchStorageScope(`${user.uid}_${saved}`);
@@ -410,7 +708,21 @@ class CloudSyncService {
             this.isApplyingRemote = false;
           }
           this.snapshot.workspaceId = saved;
-          this.snapshot.hasOwnedWorkspace = saved === this.ownWorkspaceIdFor(user.uid);
+          this.snapshot.hasOwnedWorkspace = cachedIsOwner;
+          this.snapshot.isWorkspaceOwner = cachedIsOwner;
+          this.snapshot.activeRole = cachedRole;
+          if (!cachedIsOwner) {
+            this.snapshot.activeMember = {
+              workspaceId: saved,
+              uid: user.uid,
+              email: user.email || '',
+              displayName: meta.cachedDisplayName || user.displayName || 'مستخدم',
+              role: cachedRole,
+              status: 'active',
+              assignedGrades: meta.cachedAssignedGrades || [],
+              assignedSubjects: meta.cachedAssignedSubjects || [],
+            };
+          }
           this.snapshot.loadingAccess = false;
           this.emit();
         }
@@ -529,10 +841,8 @@ class CloudSyncService {
   }
 
   async logOut(): Promise<void> {
-    if (this.debounceTimer !== null) {
-      window.clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
+    this.clearTimers();
+    this.retryAttempt = 0;
     await signOut(auth);
   }
 
@@ -734,6 +1044,7 @@ class CloudSyncService {
       const ops: BatchOp[] = [];
       const currentStudentIds: string[] = [];
       const currentStaffIds: string[] = [];
+      const nextChunkCounts: Record<string, number> = { ...meta.recordChunkCounts };
 
       if (roleMeta.canWriteStudents) {
         for (const st of s.students) {
@@ -749,8 +1060,12 @@ class CloudSyncService {
           ops.push((b) => b.set(ref, payload, { merge: true }));
         }
 
-        // Propagate explicit deletions compared to last synced snapshot (never deletes docs created remotely)
-        const deletedStudents = computeDeletedIds(meta.lastSyncedStudentIds, currentStudentIds);
+        // Distinguish intentional empty-list deletion (recorded tombstones) from accidental local wipe
+        const deletedStudents = computeEffectiveDeletions({
+          previousSyncedIds: meta.lastSyncedStudentIds,
+          currentLocalIds: currentStudentIds,
+          explicitDeletedIds: meta.pendingDeletedStudentIds,
+        });
         for (const sid of deletedStudents) {
           const ref = doc(db, 'workspaces', workspaceId, 'students', sanitizeCloudId(sid, 64));
           ops.push((b) => b.delete(ref));
@@ -771,7 +1086,11 @@ class CloudSyncService {
           ops.push((b) => b.set(ref, payload, { merge: true }));
         }
 
-        const deletedStaff = computeDeletedIds(meta.lastSyncedStaffIds, currentStaffIds);
+        const deletedStaff = computeEffectiveDeletions({
+          previousSyncedIds: meta.lastSyncedStaffIds,
+          currentLocalIds: currentStaffIds,
+          explicitDeletedIds: meta.pendingDeletedStaffIds,
+        });
         for (const mid of deletedStaff) {
           const ref = doc(db, 'workspaces', workspaceId, 'staff', sanitizeCloudId(mid, 64));
           ops.push((b) => b.delete(ref));
@@ -784,16 +1103,16 @@ class CloudSyncService {
         if (!writableKeys.has(key)) continue;
         let itemsToSave: unknown[] = s[key];
 
-        // Protect grades of other classes when a scoped teacher saves gradebookRows
+        // Protect grades of other classes when a scoped teacher saves gradebookRows (supports sharded gradebooks)
         if (key === 'gradebookRows' && role === 'teacher') {
           const allowedStudentIds = new Set(
             filterStudentsForMember(s.students, this.snapshot.activeMember).map((st) => st.id)
           );
           if (!allowedStudentIds.size) continue;
-          const remoteGb = await getDoc(doc(db, 'workspaces', workspaceId, 'records', key));
+          const remoteGb = await readRecordPayload(workspaceId, key);
           const remoteItems =
-            remoteGb.exists() && Array.isArray(remoteGb.data()?.payload?.items)
-              ? (remoteGb.data().payload.items as Array<{ studentId: string }>)
+            remoteGb.exists && Array.isArray(remoteGb.value)
+              ? (remoteGb.value as Array<{ studentId: string }>)
               : [];
           const untouchedOtherRows = remoteItems.filter(
             (r) => !allowedStudentIds.has(r.studentId)
@@ -804,44 +1123,78 @@ class CloudSyncService {
           itemsToSave = [...untouchedOtherRows, ...myEditedRows];
         }
 
-        const ref = doc(db, 'workspaces', workspaceId, 'records', key);
-        const payload = {
-          ownerId: wsOwnerId,
-          kind: key,
-          payload: { items: stripUndefinedDeep(itemsToSave) },
-          updatedAt: serverTimestamp(),
-        };
-        ops.push((b) => b.set(ref, payload, { merge: true }));
+        const built = buildRecordWriteOps({
+          wsOwnerId,
+          workspaceId,
+          key,
+          format: 'list',
+          value: itemsToSave,
+          previousChunkCount: Number(meta.recordChunkCounts[key] || 0),
+        });
+        ops.push(...built.ops);
+        nextChunkCounts[key] = built.nextChunkCount;
       }
 
       for (const key of CLOUD_RECORD_MAP_KEYS) {
         if (!writableKeys.has(key)) continue;
         if (key === 'officialPrintPrefs' || key === 'certOverlayProfiles') continue;
-        const ref = doc(db, 'workspaces', workspaceId, 'records', key);
-        const payload = {
-          ownerId: wsOwnerId,
-          kind: key,
-          payload: { data: stripUndefinedDeep(s[key]) },
-          updatedAt: serverTimestamp(),
-        };
-        ops.push((b) => b.set(ref, payload, { merge: true }));
+
+        const built = buildRecordWriteOps({
+          wsOwnerId,
+          workspaceId,
+          key,
+          format: 'map',
+          value: s[key],
+          previousChunkCount: Number(meta.recordChunkCounts[key] || 0),
+        });
+        ops.push(...built.ops);
+        nextChunkCounts[key] = built.nextChunkCount;
       }
 
       await commitOperationsInChunks(ops);
 
-      // Update sync metadata after full commit
-      const latestWs = await getDoc(wsRef);
-      const updatedRemoteMs = latestWs.exists()
-        ? timestampToMs(latestWs.data()?.updatedAt)
-        : Date.now();
+      // Atomically bump workspace-wide monotonic revision clock so ALL roles (including teachers) trigger conflict detection
+      const clockRef = doc(db, 'workspaces', workspaceId, 'syncState', 'clock');
+      const bumpedRevision = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(clockRef);
+        const currentRev = snap.exists() ? Number(snap.data()?.revision || 0) : 0;
+        const nextRev = currentRev + 1;
+        tx.set(clockRef, {
+          ownerId: wsOwnerId,
+          revision: nextRev,
+          lastEditorUid: uid,
+          lastEditorRole: role,
+          updatedAt: serverTimestamp(),
+        });
+        return nextRev;
+      });
+
+      const [latestWs, latestClock] = await Promise.all([
+        getDoc(wsRef),
+        readRemoteClock(workspaceId),
+      ]);
+      const updatedRemoteMs = Math.max(
+        latestClock.updatedAtMs,
+        latestWs.exists() ? timestampToMs(latestWs.data()?.updatedAt) : 0
+      );
       writeSyncMeta(uid, workspaceId, {
         lastPulledRemoteMs: updatedRemoteMs || Date.now(),
+        lastPulledRevision: latestClock.revision || bumpedRevision,
         localDirty: false,
         localDirtyAtMs: 0,
         lastSyncedStudentIds: roleMeta.canWriteStudents ? currentStudentIds : meta.lastSyncedStudentIds,
         lastSyncedStaffIds: roleMeta.canWriteStaff ? currentStaffIds : meta.lastSyncedStaffIds,
+        pendingDeletedStudentIds: roleMeta.canWriteStudents ? [] : meta.pendingDeletedStudentIds,
+        pendingDeletedStaffIds: roleMeta.canWriteStaff ? [] : meta.pendingDeletedStaffIds,
+        recordChunkCounts: nextChunkCounts,
+        cachedRole: role,
+        cachedIsOwner: isOwner,
+        cachedDisplayName: this.snapshot.activeMember?.displayName || user.displayName || undefined,
+        cachedAssignedGrades: this.snapshot.activeMember?.assignedGrades,
+        cachedAssignedSubjects: this.snapshot.activeMember?.assignedSubjects,
       });
 
+      this.retryAttempt = 0;
       this.snapshot.workspaceId = workspaceId;
       this.snapshot.workspaceOwnerId = wsOwnerId;
       this.snapshot.workspaceSchoolName = s.letterhead.school || 'المدرسة';
@@ -858,8 +1211,16 @@ class CloudSyncService {
       this.emit();
       return { ok: true };
     } catch (error) {
-      this.snapshot.status = 'error';
-      this.snapshot.lastError = error instanceof Error ? error.message : String(error);
+      if (!navigator.onLine) {
+        this.snapshot.status = 'offline';
+        this.snapshot.lastError = 'انقطع الاتصال؛ تم حفظ تعديلاتك محلياً وستُرفع تلقائياً عند عودة الشبكة.';
+      } else {
+        this.snapshot.status = 'error';
+        this.snapshot.lastError = error instanceof Error ? error.message : String(error);
+        if (isRetryableSyncError(error)) {
+          this.scheduleRetry();
+        }
+      }
       this.emit();
       return { ok: false, error: this.snapshot.lastError };
     }
@@ -952,16 +1313,20 @@ class CloudSyncService {
         this.isApplyingRemote = false;
       }
 
-      const remoteUpdatedAtMs = timestampToMs(wsData.updatedAt);
+      const remoteClock = await readRemoteClock(workspaceId);
+      const remoteUpdatedAtMs = Math.max(remoteClock.updatedAtMs, timestampToMs(wsData.updatedAt));
+      const remoteRevision = remoteClock.revision;
       const meta = readSyncMeta(uid, workspaceId);
 
-      // Protect unsynced local edits when a newer remote update exists
+      // Protect unsynced local edits when a newer remote update or revision clock advance exists
       if (
         !opts?.force &&
         hasSyncConflict({
           localDirty: meta.localDirty,
           lastPulledRemoteMs: meta.lastPulledRemoteMs,
           remoteUpdatedAtMs,
+          lastPulledRevision: meta.lastPulledRevision,
+          remoteRevision,
         })
       ) {
         this.snapshot.workspaceId = workspaceId;
@@ -973,6 +1338,7 @@ class CloudSyncService {
         this.snapshot.syncConflict = {
           workspaceId,
           remoteUpdatedAtMs,
+          remoteRevision,
           localDirtyAtMs: meta.localDirtyAtMs,
         };
         this.snapshot.status = 'conflict';
@@ -999,9 +1365,10 @@ class CloudSyncService {
         ? fetchAllDocsPaginated(['workspaces', workspaceId, 'staff'])
         : Promise.resolve(null);
 
+      // Transparently pulls single-doc OR sharded record collections
       const recordsPromise = Promise.all(
         readableKeys.map((key) =>
-          getDoc(doc(db, 'workspaces', workspaceId, 'records', key)).then((d) => ({ key, snap: d }))
+          readRecordPayload(workspaceId, key).then((rec) => ({ key, rec }))
         )
       );
 
@@ -1032,15 +1399,13 @@ class CloudSyncService {
           } else if (activeRole === 'teacher') {
             draft.staff = [];
           }
-          for (const { key, snap: recDoc } of recordResults) {
-            if (!recDoc.exists()) continue;
-            const payload = recDoc.data().payload as { items?: unknown; data?: unknown } | undefined;
-            if (!payload) continue;
+          for (const { key, rec } of recordResults) {
+            if (!rec.exists) continue;
             if (key === 'officialPrintPrefs' || key === 'certOverlayProfiles') continue;
-            if ((CLOUD_RECORD_LIST_KEYS as readonly string[]).includes(key) && Array.isArray(payload.items)) {
-              (draft as unknown as Record<string, unknown>)[key] = payload.items;
-            } else if ((CLOUD_RECORD_MAP_KEYS as readonly string[]).includes(key) && payload.data && typeof payload.data === 'object') {
-              (draft as unknown as Record<string, unknown>)[key] = payload.data;
+            if (rec.format === 'list' && Array.isArray(rec.value)) {
+              (draft as unknown as Record<string, unknown>)[key] = rec.value;
+            } else if (rec.format === 'map' && rec.value && typeof rec.value === 'object') {
+              (draft as unknown as Record<string, unknown>)[key] = rec.value;
             }
           }
         });
@@ -1048,12 +1413,26 @@ class CloudSyncService {
         this.isApplyingRemote = false;
       }
 
+      const nextChunkCounts: Record<string, number> = { ...meta.recordChunkCounts };
+      for (const { key, rec } of recordResults) {
+        if (rec.exists) nextChunkCounts[key] = rec.chunkCount;
+      }
+
       writeSyncMeta(uid, workspaceId, {
         lastPulledRemoteMs: remoteUpdatedAtMs || Date.now(),
+        lastPulledRevision: remoteRevision,
         localDirty: false,
         localDirtyAtMs: 0,
         lastSyncedStudentIds: studentDocs.map((d) => d.id),
         lastSyncedStaffIds: staffDocs ? staffDocs.map((d) => d.id) : meta.lastSyncedStaffIds,
+        pendingDeletedStudentIds: [],
+        pendingDeletedStaffIds: [],
+        recordChunkCounts: nextChunkCounts,
+        cachedRole: activeRole,
+        cachedIsOwner: isOwner,
+        cachedDisplayName: activeMember?.displayName || user.displayName || undefined,
+        cachedAssignedGrades: activeMember?.assignedGrades,
+        cachedAssignedSubjects: activeMember?.assignedSubjects,
       });
 
       this.snapshot.workspaceId = workspaceId;
