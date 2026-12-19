@@ -11,6 +11,10 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
+        // Disable automatic PWA service-worker injection. Native Capacitor Android
+        // must not register the web service worker; the browser registers it explicitly
+        // from src/main.ts only when it is not running inside the native app.
+        injectRegister: null,
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
