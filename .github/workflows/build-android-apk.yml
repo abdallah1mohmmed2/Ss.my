@@ -85,27 +85,23 @@ jobs:
               raise SystemExit("Permanent keystore is missing or empty")
           s = p.read_text()
           signing_block = """
-          // Explicitly configure release signing after the Capacitor Android template.
+          // Configure the exact signing object consumed by the Android release variant.
           android {
-              signingConfigs {
-                  release {
-                      storeFile file("@@KEYSTORE_PATH@@")
-                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
-                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
-                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
-                  }
+              def releaseSigning = signingConfigs.findByName("release")
+              if (releaseSigning == null) {
+                  releaseSigning = signingConfigs.create("release")
               }
-              buildTypes {
-                  release {
-                      signingConfig signingConfigs.release
-                  }
-              }
+              releaseSigning.storeFile = file("@@KEYSTORE_PATH@@")
+              releaseSigning.storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+              releaseSigning.keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+              releaseSigning.keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+              buildTypes.getByName("release").signingConfig = releaseSigning
           }
           """
           s += signing_block.replace("@@KEYSTORE_PATH@@", str(keystore))
           p.write_text(s)
           print("Keystore exists:", keystore.is_file(), "bytes:", keystore.stat().st_size)
-          print("App Gradle signing config appended and linked to release build type.")
+          print("Release signing configuration explicitly assigned to the release variant.")
           print("Permanent release signing preparation completed.")
           PY
             echo "configured=true" >> "$GITHUB_OUTPUT"
