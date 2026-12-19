@@ -67,7 +67,7 @@ jobs:
           PY
           npx cap sync android
 
-      - name: Configure permanent Android signing
+      - name: Prepare permanent Android signing key
         id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -77,72 +77,36 @@ jobs:
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/madrasati-release.jks
-            python3 - <<'PY'
-          from pathlib import Path
-          p = Path("android/app/build.gradle")
-          keystore = (p.parent / "madrasati-release.jks").resolve()
-          if not keystore.is_file() or keystore.stat().st_size == 0:
-              raise SystemExit("Permanent keystore is missing or empty")
-          s = p.read_text()
-          signing_block = """
-          // Initial Android DSL configuration.
-          android {
-              signingConfigs {
-                  release {
-                      storeFile project.file("madrasati-release.jks")
-                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
-                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
-                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
-                  }
-              }
-              buildTypes {
-                  release {
-                      signingConfig signingConfigs.getByName("release")
-                  }
-              }
-          }
-
-          // Finalize the Android DSL before AGP creates release variant tasks.
-          androidComponents.finalizeDsl { androidExtension ->
-              def releaseSigning = androidExtension.signingConfigs.findByName("release")
-              if (releaseSigning == null) {
-                  releaseSigning = androidExtension.signingConfigs.create("release")
-              }
-              releaseSigning.storeFile = project.file("madrasati-release.jks")
-              releaseSigning.storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
-              releaseSigning.keyAlias = System.getenv("ANDROID_KEY_ALIAS")
-              releaseSigning.keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
-              androidExtension.buildTypes.getByName("release").signingConfig = releaseSigning
-              println("Finalized release signing keystore: " + releaseSigning.storeFile)
-              if (releaseSigning.storeFile == null || !releaseSigning.storeFile.isFile()) {
-                  throw new GradleException("Permanent release keystore is missing at finalized Android DSL stage")
-              }
-          }
-          """
-          s += signing_block
-          p.write_text(s)
-          print("Keystore exists:", keystore.is_file(), "bytes:", keystore.stat().st_size)
-          print("Release signing configuration explicitly assigned to the release variant.")
-          print("Permanent release signing preparation completed.")
-          PY
+            test -s android/app/madrasati-release.jks
+            keytool -list -keystore android/app/madrasati-release.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null
             echo "configured=true" >> "$GITHUB_OUTPUT"
-            echo "Permanent signing configured."
+            echo "Permanent keystore decoded and validated. Gradle release DSL will remain untouched; APK will be signed explicitly after packaging."
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Permanent signing secrets are not configured yet; building a debug APK."
           fi
 
-      - name: Build signed Release APK
+      - name: Build and sign Release APK
         if: steps.signing.outputs.configured == 'true'
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          for attempt in 1 2 3; do
-            ./gradlew assembleRelease --no-daemon && exit 0
-            echo "Gradle attempt $attempt failed; retrying after Maven rate-limit backoff."
-            sleep $((attempt * 20))
-          done
-          exit 1
+          ./gradlew assembleRelease --no-daemon
+          unsigned_apk=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*unsigned*.apk' -print -quit)
+          if [ -z "$unsigned_apk" ]; then
+            unsigned_apk=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' ! -name '*signed*.apk' -print -quit)
+          fi
+          test -n "$unsigned_apk" && test -s "$unsigned_apk"
+          apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print | sort -V | tail -n 1)
+          test -x "$apksigner"
+          signed_apk="app/build/outputs/apk/release/app-release.apk"
+          "$apksigner" sign --ks app/madrasati-release.jks --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD --out "$signed_apk" "$unsigned_apk"
+          "$apksigner" verify --verbose --print-certs "$signed_apk"
+          test -s "$signed_apk"
 
       - name: Build Debug APK
         if: steps.signing.outputs.configured != 'true'
