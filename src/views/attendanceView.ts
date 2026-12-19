@@ -21,6 +21,8 @@ import {
 } from '../core/printEngine';
 import { closeModal, openModal, showToast } from '../core/shell';
 import { store } from '../core/store';
+import { getTeacherScopedClasses, getTeacherScopedStudents } from '../core/teacherPortalLogic';
+import { teacherPortalStore } from '../core/teacherPortalStore';
 import type { AttendanceCode, TeacherAttendanceStatus } from '../core/types';
 
 type AttendanceTab = 'rollcall' | 'timetable' | 'calendar' | 'teachers';
@@ -85,13 +87,21 @@ export function renderAttendanceView(container: HTMLElement) {
   let bodyHtml = '';
   let toolbarLeadingHtml = '';
 
+  const isTeacher = teacherPortalStore.isTeacherMode();
+
   if (activeMode === 'students') {
-    toolbarLeadingHtml = `
-      <div class="segmented" role="tablist" aria-label="أقسام حضور وغياب الطلاب">
-        <button type="button" class="seg-btn ${resolvedTab === 'rollcall' ? 'active' : ''}" data-att-tab="rollcall">1. تحضير الطلاب (${escapeHtml(selectedDate)})</button>
-        <button type="button" class="seg-btn ${resolvedTab === 'calendar' ? 'active' : ''}" data-att-tab="calendar">2. السنة الدراسية والعطل والإجازات</button>
-      </div>
-    `;
+    toolbarLeadingHtml = isTeacher
+      ? `
+        <div class="toolbar-group">
+          <span class="status-text status-info">${icon('attendance', 15)} التحضير اليومي السريع لشعبتك (${escapeHtml(selectedDate)})</span>
+        </div>
+      `
+      : `
+        <div class="segmented" role="tablist" aria-label="أقسام حضور وغياب الطلاب">
+          <button type="button" class="seg-btn ${resolvedTab === 'rollcall' ? 'active' : ''}" data-att-tab="rollcall">1. تحضير الطلاب (${escapeHtml(selectedDate)})</button>
+          <button type="button" class="seg-btn ${resolvedTab === 'calendar' ? 'active' : ''}" data-att-tab="calendar">2. السنة الدراسية والعطل والإجازات</button>
+        </div>
+      `;
   } else if (activeMode === 'staffAttendance') {
     toolbarLeadingHtml = `
       <div class="toolbar-group">
@@ -164,7 +174,17 @@ function renderRollcallTab(
   dateStatus: { isOff: boolean; reason?: string; kind?: string }
 ): string {
   const s = store.state;
-  const activeStudentsAll = s.students.filter((st) => st.status !== 'منقول' && st.status !== 'مستبعد');
+  const isTeacher = teacherPortalStore.isTeacherMode();
+  const teacherIdentity = isTeacher ? teacherPortalStore.getActiveIdentity() : null;
+  const scopedClasses = teacherIdentity
+    ? getTeacherScopedClasses(s.classes, teacherIdentity)
+    : s.classes;
+  if (selectedClassFilter !== 'all' && !scopedClasses.some((c) => c.code === selectedClassFilter)) {
+    selectedClassFilter = 'all';
+  }
+  const activeStudentsAll = teacherIdentity
+    ? getTeacherScopedStudents(s.students, teacherIdentity)
+    : s.students.filter((st) => st.status !== 'منقول' && st.status !== 'مستبعد');
   const activeFiltered = activeStudentsAll.filter(
     (st) => selectedClassFilter === 'all' || st.grade === selectedClassFilter
   );
@@ -228,8 +248,8 @@ function renderRollcallTab(
           <div class="form-field" style="gap: 2px;">
             <label for="att-class-filter">الفصل / الشعبة</label>
             <select id="att-class-filter" class="ctrl" aria-label="تصفية حسب الفصل">
-              <option value="all" ${selectedClassFilter === 'all' ? 'selected' : ''}>كل الفصول (${activeStudentsAll.length})</option>
-              ${s.classes
+              <option value="all" ${selectedClassFilter === 'all' ? 'selected' : ''}>${isTeacher ? 'شعبي المسندة' : 'كل الفصول'} (${activeStudentsAll.length})</option>
+              ${scopedClasses
                 .map((c) => `<option value="${escapeHtml(c.code)}" ${selectedClassFilter === c.code ? 'selected' : ''}>${escapeHtml(c.label)}</option>`)
                 .join('')}
             </select>
@@ -248,6 +268,14 @@ function renderRollcallTab(
       </div>
 
       ${
+        isTeacher
+          ? `<div class="notice-banner notice-info" style="padding:10px 14px; font-size:0.9rem;">
+              <span>جميع الطلاب <strong>«حاضر»</strong> تلقائياً — اضغط فقط على الطالب الغائب أو المستأذن لتوفير وقت الحصة.</span>
+            </div>`
+          : ''
+      }
+
+      ${
         dateStatus.isOff
           ? `
         <div class="notice-banner notice-warning" id="att-holiday-banner">
@@ -255,7 +283,7 @@ function renderRollcallTab(
             <strong>${escapeHtml(dayName)} (${escapeHtml(selectedDate)}) — يوم غير دراسي</strong>
             <div class="meta-line"><span>${escapeHtml(dateStatus.reason || 'إجازة رسمية')} — لا يُسمح برصد تحضير منتظم في هذا التاريخ.</span></div>
           </div>
-          <button type="button" class="btn btn-sm" id="att-goto-calendar-btn">إدارة العطل والتقويم</button>
+          ${!isTeacher ? `<button type="button" class="btn btn-sm" id="att-goto-calendar-btn">إدارة العطل والتقويم</button>` : ''}
         </div>
       `
           : `

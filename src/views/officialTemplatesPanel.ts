@@ -1,3 +1,4 @@
+import { cloudAssets } from '../core/cloudAssets';
 import { icon } from '../core/icons';
 import { escapeHtml } from '../core/logic';
 import {
@@ -73,12 +74,37 @@ function loadAllPrintPrefs(): PrintPrefsMap {
   }
 }
 
+let printPrefsPushTimer: number | null = null;
+
 function saveAllPrintPrefs(map: PrintPrefsMap) {
   try {
     window.localStorage.setItem(PRINT_PREFS_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // Ignore storage quota or private browsing errors
   }
+  if (printPrefsPushTimer !== null) window.clearTimeout(printPrefsPushTimer);
+  printPrefsPushTimer = window.setTimeout(() => {
+    printPrefsPushTimer = null;
+    void cloudAssets.pushPrefRecord('officialPrintPrefs', map as Record<string, unknown>);
+  }, 1200);
+}
+
+export async function pushOfficialPrintPrefsToCloud(): Promise<{ ok: boolean; error?: string }> {
+  return cloudAssets.pushPrefRecord(
+    'officialPrintPrefs',
+    loadAllPrintPrefs() as Record<string, unknown>
+  );
+}
+
+export async function pullOfficialPrintPrefsFromCloud(): Promise<{ ok: boolean; loaded: boolean }> {
+  const remote = await cloudAssets.pullPrefRecord<PrintPrefsMap>('officialPrintPrefs');
+  if (!remote || typeof remote !== 'object') return { ok: true, loaded: false };
+  try {
+    window.localStorage.setItem(PRINT_PREFS_STORAGE_KEY, JSON.stringify(remote));
+  } catch {
+    // ignore storage errors
+  }
+  return { ok: true, loaded: true };
 }
 
 function getTemplatePrefs(id: OfficialTemplateId): PrintLayoutPrefs {

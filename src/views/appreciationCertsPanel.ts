@@ -21,6 +21,7 @@ import {
   type CertTextContent,
   type CustomCertTemplate,
 } from '../core/appreciationCertsEngine';
+import { cloudAssets, compressImageFileToDataUrl } from '../core/cloudAssets';
 import { icon } from '../core/icons';
 import { escapeHtml } from '../core/logic';
 import { closeModal, openModal, showToast } from '../core/shell';
@@ -55,6 +56,68 @@ function savePrefs(p: StoredAppreciationPrefs): boolean {
   } catch {
     return false;
   }
+}
+
+export async function pushCustomCertTemplatesToCloud(): Promise<{ ok: boolean; uploaded: number; error?: string }> {
+  await cloudAssets.ensureHydrated();
+  let uploaded = 0;
+  for (const tpl of prefs.customTemplates) {
+    const res = await cloudAssets.putAsset({
+      kind: 'cert_template',
+      targetId: tpl.id,
+      fileName: `${tpl.name}.jpg`,
+      dataUrl: tpl.imageDataUrl,
+      meta: {
+        name: tpl.name,
+        audienceHint: tpl.audienceHint,
+        orientation: tpl.orientation,
+        printBackground: tpl.printBackground,
+        fields: tpl.fields,
+        createdAt: tpl.createdAt,
+      },
+    });
+    if (res.ok && res.synced) uploaded++;
+  }
+  return { ok: true, uploaded };
+}
+
+export async function pullCustomCertTemplatesFromCloud(): Promise<{ ok: boolean; loaded: number; error?: string }> {
+  const res = await cloudAssets.pullAllCloudAssets(['cert_template']);
+  if (!res.ok) return { ok: false, loaded: 0, error: res.error };
+  const cloudTpls = cloudAssets.listAssets('cert_template');
+  let merged = 0;
+  const byId = new Map<string, CustomCertTemplate>();
+  for (const existing of prefs.customTemplates) {
+    byId.set(existing.id, existing);
+  }
+  for (const rec of cloudTpls) {
+    if (!rec.targetId || !rec.dataUrl) continue;
+    const m = (rec.meta || {}) as Record<string, unknown>;
+    const rebuilt: CustomCertTemplate = {
+      id: rec.targetId,
+      kind: 'custom',
+      name: typeof m.name === 'string' && m.name.trim() ? m.name : rec.fileName.replace(/\.[^.]+$/, ''),
+      audienceHint:
+        m.audienceHint === 'student' || m.audienceHint === 'teacher' || m.audienceHint === 'both'
+          ? m.audienceHint
+          : 'both',
+      orientation: m.orientation === 'portrait' ? 'portrait' : 'landscape',
+      imageDataUrl: rec.dataUrl,
+      printBackground: typeof m.printBackground === 'boolean' ? m.printBackground : true,
+      fields:
+        m.fields && typeof m.fields === 'object'
+          ? (m.fields as CustomCertTemplate['fields'])
+          : undefined,
+      createdAt: typeof m.createdAt === 'string' ? m.createdAt : rec.updatedAt,
+    };
+    byId.set(rebuilt.id, rebuilt);
+    merged++;
+  }
+  if (merged > 0) {
+    prefs.customTemplates = Array.from(byId.values());
+    savePrefs(prefs);
+  }
+  return { ok: true, loaded: merged };
 }
 
 let prefs: StoredAppreciationPrefs = loadPrefs();
@@ -241,6 +304,20 @@ function persistCustomTemplateFields(tpl: AnyCertTemplate, fieldKey: CertFieldKe
   nextFields[fieldKey] = { ...(nextFields[fieldKey] || {}), ...patch };
   prefs.customTemplates[idx] = { ...existing, fields: nextFields };
   savePrefs(prefs);
+  void cloudAssets.putAsset({
+    kind: 'cert_template',
+    targetId: existing.id,
+    fileName: `${existing.name}.jpg`,
+    dataUrl: existing.imageDataUrl,
+    meta: {
+      name: existing.name,
+      audienceHint: existing.audienceHint,
+      orientation: existing.orientation,
+      printBackground: existing.printBackground,
+      fields: nextFields,
+      createdAt: existing.createdAt,
+    },
+  });
 }
 
 function applyStageZoom(host: HTMLElement, orientation: CertOrientation) {
@@ -321,24 +398,34 @@ function openUploadTemplateModal(host: HTMLElement, onAfterPrint?: (summary: str
     const file = fileInput.files?.[0];
     if (!file) return;
     try {
-      const dataUrl = await compressUploadedImage(file);
-      pendingDataUrl = dataUrl;
-      const probe = new Image();
-      probe.onload = () => {
-        detectedOrientation = probe.width >= probe.height ? 'landscape' : 'portrait';
-        if (orientSelect) orientSelect.value = detectedOrientation;
-      };
-      probe.src = dataUrl;
+      const compressed = await compressImageFileToDataUrl(file, {
+        maxEdge: 1280,
+        maxBytes: 320_000,
+        initialQuality: 0.78,
+      });
+      pendingDataUrl = compressed.dataUrl;
+      detectedOrientation = compressed.width >= compressed.height ? 'landscape' : 'portrait';
+      if (orientSelect) orientSelect.value = detectedOrientation;
       if (nameInput && !nameInput.value.trim()) {
         nameInput.value = file.name.replace(/\.[^.]+$/, '');
       }
       if (previewEl) {
         previewEl.style.display = 'flex';
-        previewEl.innerHTML = `<img src="${dataUrl}" alt="معاينة القالب" style="max-width:100%; max-height:210px; object-fit:contain;" />`;
+        previewEl.innerHTML = `<img src="${pendingDataUrl}" alt="معاينة القالب" style="max-width:100%; max-height:210px; object-fit:contain;" />`;
       }
       if (saveBtn) saveBtn.disabled = false;
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'تعذر قراءة الصورة');
+    } catch {
+      try {
+        const fallback = await compressUploadedImage(file);
+        pendingDataUrl = fallback;
+        if (previewEl) {
+          previewEl.style.display = 'flex';
+          previewEl.innerHTML = `<img src="${fallback}" alt="معاينة القالب" style="max-width:100%; max-height:210px; object-fit:contain;" />`;
+        }
+        if (saveBtn) saveBtn.disabled = false;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'تعذر قراءة الصورة');
+      }
     }
   });
 
@@ -356,10 +443,27 @@ function openUploadTemplateModal(host: HTMLElement, onAfterPrint?: (summary: str
     };
     prefs.customTemplates.unshift(newTpl);
     const saved = savePrefs(prefs);
+    void cloudAssets
+      .putAsset({
+        kind: 'cert_template',
+        targetId: newTpl.id,
+        fileName: `${newTpl.name}.jpg`,
+        dataUrl: newTpl.imageDataUrl,
+        meta: {
+          name: newTpl.name,
+          audienceHint: newTpl.audienceHint,
+          orientation: newTpl.orientation,
+          printBackground: newTpl.printBackground,
+          createdAt: newTpl.createdAt,
+        },
+      })
+      .then((res) => {
+        if (res.synced) {
+          showToast(`تم حفظ ومزامنة قالب "${newTpl.name}" في السحابة بنجاح`);
+        }
+      });
     if (!saved) {
-      prefs.customTemplates.shift();
-      showToast('مساحة المتصفح ممتلئة. احذف قالباً قديماً أو استخدم صورة أصغر حجماً.');
-      return;
+      showToast('تم حفظ القالب في ذاكرة المرفقات السحابية (مساحة المتصفح النصية ممتلئة).');
     }
     selectedTemplateId = newTpl.id;
     orientationOverride = null;
@@ -524,6 +628,10 @@ export function renderAppreciationCertsWorkspace(
               <span class="meta-sep">·</span>
               <span>${prefs.customTemplates.length} مرفوع يدوياً</span>
             </span>
+            <button type="button" class="btn btn-sm" id="ac-cloud-sync-btn" title="مزامنة القوالب المرفوعة مع السحابة">
+              ${icon('refresh', 14)}
+              <span>مزامنة السحابة</span>
+            </button>
             <button type="button" class="btn btn-sm btn-primary" id="ac-upload-btn">
               ${icon('upload', 14)}
               <span>رفع قالب يدوي</span>
@@ -863,14 +971,29 @@ export function renderAppreciationCertsWorkspace(
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const delId = btn.dataset.acDel;
+      if (!delId) return;
       prefs.customTemplates = prefs.customTemplates.filter((t) => t.id !== delId);
       savePrefs(prefs);
+      void cloudAssets.deleteAsset('cert_template', delId);
       if (selectedTemplateId === delId) {
         selectedTemplateId = BUILT_IN_CERT_TEMPLATES[0].id;
       }
-      showToast('تم حذف القالب المخصص.');
+      showToast('تم حذف القالب المخصص من الجهاز والسحابة.');
       renderAppreciationCertsWorkspace(host, onAfterPrint);
     });
+  });
+
+  // Cloud sync trigger
+  document.getElementById('ac-cloud-sync-btn')?.addEventListener('click', async () => {
+    showToast('جاري مزامنة قوالب الشهادات مع السحابة...');
+    const pushed = await pushCustomCertTemplatesToCloud();
+    const pulled = await pullCustomCertTemplatesFromCloud();
+    if (!pulled.ok) {
+      showToast(pulled.error || 'سجّل الدخول بحساب Google أولاً لمزامنة القوالب.');
+    } else {
+      showToast(`تمت المزامنة: رفع ${pushed.uploaded} · استرداد ${pulled.loaded} قالب.`);
+      renderAppreciationCertsWorkspace(host, onAfterPrint);
+    }
   });
 
   // Upload triggers

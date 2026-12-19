@@ -1,4 +1,11 @@
 import {
+  cloudAssets,
+  compressImageFileToDataUrl,
+  readValidatedPdfFile,
+} from '../core/cloudAssets';
+import { canWriteAssetKind, formatAssetSizeKb } from '../core/cloudAssetsLogic';
+import { cloudSync } from '../core/cloudSync';
+import {
   ARCHIVE_DOC_KEYS,
   calcArchiveCompleteness,
   escapeHtml,
@@ -336,6 +343,43 @@ function openDocInspector(studentId: string, docKey: string) {
     verified: false,
     scan: null,
   };
+  const targetId = `${studentId}__${docKey}`;
+  const attached = cloudAssets.getAsset('archive_scan', targetId);
+  const snap = cloudSync.snapshot;
+  const canEditScan =
+    !snap.user ||
+    snap.isWorkspaceOwner ||
+    canWriteAssetKind(snap.activeRole, 'archive_scan');
+
+  const renderPreviewMarkup = (asset: typeof attached) => {
+    if (!asset) {
+      return `<div class="meta-line" style="padding:10px 0;">لا توجد نسخة ضوئية مرفوعة بعد لهذا المستند.</div>`;
+    }
+    const syncNote = asset.syncedAt ? 'متزامن سحابياً' : 'محفوظ محلياً (يُرفع عند المزامنة)';
+    if (asset.mimeType === 'application/pdf') {
+      return `
+        <div class="divided-row" style="padding:8px 0;">
+          <div>
+            <strong>${escapeHtml(asset.fileName)}</strong>
+            <div class="meta-line"><span>PDF · ${escapeHtml(formatAssetSizeKb(asset.sizeBytes))}</span><span class="meta-sep">·</span><span>${syncNote}</span></div>
+          </div>
+          <a class="btn btn-sm" href="${escapeHtml(asset.dataUrl)}" download="${escapeHtml(asset.fileName)}">تنزيل PDF</a>
+        </div>
+      `;
+    }
+    return `
+      <div style="display:flex; flex-direction:column; gap:6px; margin-top:6px;">
+        <img src="${escapeHtml(asset.dataUrl)}" alt="${escapeHtml(dLabel)}" style="max-width:100%; max-height:220px; object-fit:contain; border-radius:8px; border:1px solid var(--border-hairline); background:var(--surface-subtle);" />
+        <div class="meta-line">
+          <span>${escapeHtml(asset.fileName)}</span>
+          <span class="meta-sep">·</span>
+          <span>${escapeHtml(formatAssetSizeKb(asset.sizeBytes))}</span>
+          <span class="meta-sep">·</span>
+          <span>${syncNote}</span>
+        </div>
+      </div>
+    `;
+  };
 
   openModal(
     `إدارة الوثيقة: ${dLabel}`,
@@ -364,6 +408,22 @@ function openDocInspector(studentId: string, docKey: string) {
         <div class="form-field"><label for="dm-borrow-note">المستلم والغرض</label><input id="dm-borrow-note" type="text" class="ctrl" value="${escapeHtml(rec.borrowNote || '')}" /></div>
         <div class="form-field"><label for="dm-return-date">تاريخ الإرجاع</label><input id="dm-return-date" type="date" class="ctrl" value="${escapeHtml(rec.returnDate || '2026-12-23')}" /></div>
       </div>
+      <div class="desk-tile" style="gap:8px; margin-top:4px;">
+        <div class="section-head">
+          <strong style="font-size:var(--text-sm);">النسخة الممسوحة ضوئياً (مزامنة سحابية)</strong>
+          ${
+            canEditScan
+              ? `<div class="toolbar-group">
+                  <label class="btn btn-sm" for="dm-scan-input" style="cursor:pointer;">رفع صورة / PDF</label>
+                  <input type="file" id="dm-scan-input" accept="image/jpeg,image/png,image/webp,application/pdf" style="display:none;" />
+                  ${attached ? `<button type="button" class="btn btn-sm btn-danger" id="dm-scan-delete-btn">حذف المرفق</button>` : ''}
+                </div>`
+              : ''
+          }
+        </div>
+        <div id="dm-scan-preview">${renderPreviewMarkup(attached)}</div>
+        <div class="meta-line"><span>تُضغط الصور تلقائياً (الحد الأقصى 350 كيلوبايت لملف PDF) وتُزامن بأمان داخل Firestore.</span></div>
+      </div>
       <label style="display: flex; align-items: center; gap: 8px; font-size: var(--text-sm); font-weight: 600;">
         <input type="checkbox" id="dm-verified" ${rec.verified ? 'checked' : ''} />
         اعتماد ومطابقة أمين السر (مُطابق للأصل)
@@ -372,6 +432,62 @@ function openDocInspector(studentId: string, docKey: string) {
     `
   );
 
+  // Lazy-fetch cloud scan when signed in and not cached yet
+  if (!attached && snap.user) {
+    void cloudAssets.fetchAssetFromCloud('archive_scan', targetId).then((remote) => {
+      const box = document.getElementById('dm-scan-preview');
+      if (remote && box) box.innerHTML = renderPreviewMarkup(remote);
+    });
+  }
+
+  document.getElementById('dm-scan-input')?.addEventListener('change', async (e) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const processed =
+        file.type === 'application/pdf'
+          ? await readValidatedPdfFile(file)
+          : await compressImageFileToDataUrl(file, {
+              maxEdge: 1280,
+              maxBytes: 320_000,
+              initialQuality: 0.78,
+            });
+      const res = await cloudAssets.putAsset({
+        kind: 'archive_scan',
+        targetId,
+        fileName: file.name,
+        dataUrl: processed.dataUrl,
+        width: processed.width,
+        height: processed.height,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'تعذر حفظ المرفق.');
+        return;
+      }
+      store.update((draft) => {
+        if (!draft.archiveDocs[studentId]) draft.archiveDocs[studentId] = {};
+        draft.archiveDocs[studentId][docKey] = {
+          ...(draft.archiveDocs[studentId][docKey] || rec),
+          st: draft.archiveDocs[studentId][docKey]?.st === 'missing' ? 'ok' : (draft.archiveDocs[studentId][docKey]?.st || 'ok'),
+          scan: res.record?.fileName || file.name,
+        };
+      });
+      showToast(res.synced ? 'تم رفع ومزامنة النسخة الضوئية سحابياً بنجاح' : 'تم حفظ النسخة الضوئية محلياً وستُرفع عند المزامنة');
+      openDocInspector(studentId, docKey);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'تعذر معالجة الملف المحدد');
+    } finally {
+      input.value = '';
+    }
+  });
+
+  document.getElementById('dm-scan-delete-btn')?.addEventListener('click', async () => {
+    await cloudAssets.deleteAsset('archive_scan', targetId);
+    showToast('تم حذف النسخة الضوئية من الجهاز والسحابة');
+    openDocInspector(studentId, docKey);
+  });
+
   const stSelect = document.getElementById('dm-status') as HTMLSelectElement;
   const borrowBox = document.getElementById('dm-borrow-fields') as HTMLElement;
   stSelect.addEventListener('change', () => {
@@ -379,13 +495,14 @@ function openDocInspector(studentId: string, docKey: string) {
   });
 
   document.getElementById('dm-save-btn')?.addEventListener('click', () => {
+    const currentScan = cloudAssets.getAsset('archive_scan', targetId);
     store.update((draft) => {
       if (!draft.archiveDocs[studentId]) draft.archiveDocs[studentId] = {};
       draft.archiveDocs[studentId][docKey] = {
         st: stSelect.value as ArchiveDocStatus,
         copy: (document.getElementById('dm-copy') as HTMLSelectElement).value,
         verified: (document.getElementById('dm-verified') as HTMLInputElement).checked,
-        scan: rec.scan || `${docKey}_${studentId}.pdf`,
+        scan: currentScan?.fileName || rec.scan || `${docKey}_${studentId}.pdf`,
         borrowNote: (document.getElementById('dm-borrow-note') as HTMLInputElement).value,
         returnDate: (document.getElementById('dm-return-date') as HTMLInputElement).value,
       };

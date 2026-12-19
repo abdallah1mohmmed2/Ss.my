@@ -2,10 +2,12 @@ import './styles/tokens.css';
 import './styles/layout.css';
 
 import { registerSW } from 'virtual:pwa-register';
+import { canAccessRouteForCloudRole } from './core/cloudRbac';
 import { cloudSync } from './core/cloudSync';
 import { pwa } from './core/pwa';
 import { closeModal, openOmnibox, renderShellFrame, toggleSidebar } from './core/shell';
 import { store } from './core/store';
+import { teacherPortalStore } from './core/teacherPortalStore';
 import type { RouteId } from './core/types';
 import { runViewCleanup } from './core/viewLifecycle';
 import { renderArchiveView } from './views/archiveView';
@@ -25,6 +27,9 @@ import { renderStaffProfileView } from './views/staffProfileView';
 import { renderStaffView } from './views/staffView';
 import { renderStudentProfileView } from './views/studentProfileView';
 import { renderStudentsView } from './views/studentsView';
+import { renderTeacherDashboardView } from './views/teacherDashboardView';
+import { renderTeacherReportsView } from './views/teacherReportsView';
+import { renderTeacherScheduleView } from './views/teacherScheduleView';
 import { renderTextbooksView } from './views/textbooksView';
 
 const VIEW_RENDERERS: Record<RouteId, (container: HTMLElement) => void> = {
@@ -46,10 +51,32 @@ const VIEW_RENDERERS: Record<RouteId, (container: HTMLElement) => void> = {
   staffProfile: renderStaffProfileView,
 };
 
+const TEACHER_ALLOWED_ROUTES: RouteId[] = [
+  'dashboard',
+  'gradebook',
+  'attendance',
+  'staffTimetable',
+  'reports',
+  'studentProfile',
+];
+
 let lastRoute: RouteId | null = null;
+let lastCloudKey = '';
 
 function renderApp() {
   document.documentElement.classList.toggle('dark', store.state.theme === 'dark');
+
+  const isTeacher = teacherPortalStore.isTeacherMode();
+  const cloudSnap = cloudSync.snapshot;
+  const restrictedRole =
+    cloudSnap.user && !cloudSnap.isWorkspaceOwner ? cloudSnap.activeRole : null;
+  if (
+    (restrictedRole && !canAccessRouteForCloudRole(restrictedRole, store.state.route)) ||
+    (isTeacher && !TEACHER_ALLOWED_ROUTES.includes(store.state.route))
+  ) {
+    store.navigate('dashboard');
+    return;
+  }
 
   const routeChanged =
     lastRoute !== store.state.route ||
@@ -63,7 +90,15 @@ function renderApp() {
   }
 
   const { viewportEl } = renderShellFrame(store.state.route);
-  const renderer = VIEW_RENDERERS[store.state.route] || renderDashboardView;
+  const renderer = isTeacher
+    ? store.state.route === 'dashboard'
+      ? renderTeacherDashboardView
+      : store.state.route === 'staffTimetable'
+        ? renderTeacherScheduleView
+        : store.state.route === 'reports'
+          ? renderTeacherReportsView
+          : VIEW_RENDERERS[store.state.route] || renderTeacherDashboardView
+    : VIEW_RENDERERS[store.state.route] || renderDashboardView;
   renderer(viewportEl);
 
   if (routeChanged) {
@@ -114,19 +149,37 @@ if (typeof window !== 'undefined') {
   registerSW({ immediate: true });
 }
 cloudSync.subscribe(() => {
-  const btn = document.getElementById('topbar-cloud-label');
-  if (!btn) return;
   const snap = cloudSync.snapshot;
-  if (!snap.user) {
-    btn.textContent = 'دخول / السحابة';
-  } else if (snap.status === 'syncing') {
-    btn.textContent = 'جاري المزامنة...';
-  } else if (snap.status === 'synced') {
-    btn.textContent = snap.user.displayName?.split(' ')[0] || 'متزامن';
-  } else if (snap.status === 'offline') {
-    btn.textContent = 'دون اتصال';
-  } else {
-    btn.textContent = snap.user.displayName?.split(' ')[0] || 'حسابي';
+  const btn = document.getElementById('topbar-cloud-label');
+  if (btn) {
+    if (!snap.user) {
+      btn.textContent = 'دخول / السحابة';
+    } else if (snap.status === 'syncing') {
+      btn.textContent = 'جاري المزامنة...';
+    } else if (snap.status === 'offline') {
+      btn.textContent = 'دون اتصال';
+    } else if (snap.pendingUserInvites.length > 0) {
+      btn.textContent = `دعوة (${snap.pendingUserInvites.length})`;
+    } else if (snap.status === 'synced') {
+      btn.textContent = snap.user.displayName?.split(' ')[0] || 'متزامن';
+    } else {
+      btn.textContent = snap.user.displayName?.split(' ')[0] || 'حسابي';
+    }
+  }
+
+  const nextCloudKey = [
+    snap.user?.uid || '',
+    snap.workspaceId || '',
+    snap.activeRole || '',
+    snap.isWorkspaceOwner ? '1' : '0',
+    snap.pendingUserInvites.length,
+    snap.pendingUrlInvite ? `${snap.pendingUrlInvite.workspaceId}:${snap.pendingUrlInvite.inviteId}` : '',
+    snap.activeMember?.assignedGrades.join(',') || '',
+  ].join('|');
+
+  if (nextCloudKey !== lastCloudKey) {
+    lastCloudKey = nextCloudKey;
+    renderApp();
   }
 });
 pwa.subscribe(() => {

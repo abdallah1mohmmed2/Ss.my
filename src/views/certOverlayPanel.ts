@@ -15,6 +15,7 @@ import {
   type GradeColKey,
   type PrinterCalibrationProfile,
 } from '../core/certOverlayLogic';
+import { cloudAssets } from '../core/cloudAssets';
 import { icon } from '../core/icons';
 import { escapeHtml } from '../core/logic';
 import { closeModal, openModal, showToast } from '../core/shell';
@@ -72,12 +73,43 @@ function loadCalibrationState(): StoredCalibrationState {
   };
 }
 
+let calibPushTimer: number | null = null;
+
 function saveCalibrationState(st: StoredCalibrationState) {
   try {
     localStorage.setItem(STORAGE_PROFILES_KEY, JSON.stringify(st));
   } catch {
     // ignore quota error
   }
+  if (calibPushTimer !== null) window.clearTimeout(calibPushTimer);
+  calibPushTimer = window.setTimeout(() => {
+    calibPushTimer = null;
+    void cloudAssets.pushPrefRecord(
+      'certOverlayProfiles',
+      st as unknown as Record<string, unknown>
+    );
+  }, 1200);
+}
+
+export async function pushCertOverlayProfilesToCloud(): Promise<{ ok: boolean; error?: string }> {
+  return cloudAssets.pushPrefRecord(
+    'certOverlayProfiles',
+    calibState as unknown as Record<string, unknown>
+  );
+}
+
+export async function pullCertOverlayProfilesFromCloud(): Promise<{ ok: boolean; loaded: boolean }> {
+  const remote = await cloudAssets.pullPrefRecord<StoredCalibrationState>('certOverlayProfiles');
+  if (!remote || !Array.isArray(remote.profiles) || remote.profiles.length === 0) {
+    return { ok: true, loaded: false };
+  }
+  calibState = remote;
+  try {
+    localStorage.setItem(STORAGE_PROFILES_KEY, JSON.stringify(remote));
+  } catch {
+    // ignore storage errors
+  }
+  return { ok: true, loaded: true };
 }
 
 let calibState: StoredCalibrationState = loadCalibrationState();

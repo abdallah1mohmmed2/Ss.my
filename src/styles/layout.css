@@ -848,6 +848,7 @@ th.sticky-left {
   background: var(--surface-subtle);
   font-size: var(--text-sm);
   font-weight: 600;
+  text-align: right;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

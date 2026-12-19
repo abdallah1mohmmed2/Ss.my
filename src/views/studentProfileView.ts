@@ -1,3 +1,6 @@
+import { cloudAssets, compressImageFileToDataUrl } from '../core/cloudAssets';
+import { canWriteAssetKind, formatAssetSizeKb } from '../core/cloudAssetsLogic';
+import { cloudSync } from '../core/cloudSync';
 import { icon } from '../core/icons';
 import {
   CURRENCY_SYMBOLS,
@@ -7,6 +10,8 @@ import {
 import { printHtmlDocument } from '../core/printEngine';
 import { closeModal, openModal, showToast } from '../core/shell';
 import { ROLE_META, store } from '../core/store';
+import { getTeacherScopedStudents } from '../core/teacherPortalLogic';
+import { teacherPortalStore } from '../core/teacherPortalStore';
 import {
   buildStudentAcademicTimeline,
   buildStudentAttendanceSummary,
@@ -67,23 +72,36 @@ function downloadTextArtifact(filename: string, content: string) {
 
 export function renderStudentProfileView(container: HTMLElement) {
   const s = store.state;
+  const isTeacher = teacherPortalStore.isTeacherMode();
+  const teacherIdentity = isTeacher ? teacherPortalStore.getActiveIdentity() : null;
+  const availableStudents = teacherIdentity
+    ? getTeacherScopedStudents(s.students, teacherIdentity)
+    : s.students;
+
   const student =
-    (s.activeStudentProfileId && s.students.find((x) => x.id === s.activeStudentProfileId)) ||
-    s.students[0];
+    (s.activeStudentProfileId && availableStudents.find((x) => x.id === s.activeStudentProfileId)) ||
+    availableStudents[0];
 
   if (!student) {
     container.innerHTML = `
       <section class="surface-card">
         <div class="section-head">
-          <h2 class="section-title">ملف الطالب الشامل</h2>
-          <button type="button" class="btn btn-sm btn-primary" id="p360-back-empty">العودة لقائمة الطلاب</button>
+          <h2 class="section-title">ملف الطالب</h2>
+          <button type="button" class="btn btn-sm btn-primary" id="p360-back-empty">${isTeacher ? 'العودة لدفتر الدرجات' : 'العودة لقائمة الطلاب'}</button>
         </div>
-        <div class="notice-banner notice-warning">لا توجد بيانات طلاب لعرضها حالياً.</div>
+        <div class="notice-banner notice-warning">${isTeacher ? 'لا يوجد طلاب ضمن شعبك المسندة لعرضهم حالياً.' : 'لا توجد بيانات طلاب لعرضها حالياً.'}</div>
       </section>
     `;
-    document.getElementById('p360-back-empty')?.addEventListener('click', () => store.navigate('students'));
+    document.getElementById('p360-back-empty')?.addEventListener('click', () => store.navigate(isTeacher ? 'gradebook' : 'students'));
     return;
   }
+
+  if (isTeacher && (activeTab === 'finance' || activeTab === 'archive')) {
+    activeTab = 'personal';
+  }
+  const visibleTabs = isTeacher
+    ? TAB_ITEMS.filter((t) => t.id !== 'finance' && t.id !== 'archive')
+    : TAB_ITEMS;
 
   if (lastViewedStudentId !== student.id) {
     lastViewedStudentId = student.id;
@@ -93,7 +111,9 @@ export function renderStudentProfileView(container: HTMLElement) {
   }
 
   const statusMeta = getStudentProfileStatusBadge(student);
-  const siblings = findStudentSiblings(s.students, student);
+  const siblings = isTeacher
+    ? findStudentSiblings(availableStudents, student)
+    : findStudentSiblings(s.students, student);
   const attSummary = buildStudentAttendanceSummary({
     student,
     attendanceMap: s.attendance,
@@ -145,7 +165,11 @@ export function renderStudentProfileView(container: HTMLElement) {
         <div class="surface-card">
           <div class="section-head">
             <h3 class="section-title">البيانات الشخصية والعنوان</h3>
-            <button type="button" class="btn btn-sm btn-primary" id="p360-edit-personal-btn">تعديل البيانات</button>
+            ${
+              isTeacher
+                ? `<span class="meta-line">للقراءة فقط</span>`
+                : `<button type="button" class="btn btn-sm btn-primary" id="p360-edit-personal-btn">تعديل البيانات</button>`
+            }
           </div>
           <div class="divided-list">
             <div class="divided-row">
@@ -275,10 +299,14 @@ export function renderStudentProfileView(container: HTMLElement) {
                       <span class="tabular-nums" style="font-weight: 700;">المعدل: ${yr.gpaPct}%</span>
                       <span class="meta-sep">·</span>
                       <span class="status-text ${tone}">${escapeHtml(yr.resultStatus)} (${escapeHtml(yr.rankLabel)})</span>
-                      <button type="button" class="btn btn-sm" data-print-year-cert="${escapeHtml(yr.id)}">
-                        ${icon('print', 14)}
-                        <span>طباعة شهادة السنة</span>
-                      </button>
+                      ${
+                        !isTeacher
+                          ? `<button type="button" class="btn btn-sm" data-print-year-cert="${escapeHtml(yr.id)}">
+                              ${icon('print', 14)}
+                              <span>طباعة شهادة السنة</span>
+                            </button>`
+                          : ''
+                      }
                     </div>
                   </div>
                   ${
@@ -370,7 +398,11 @@ export function renderStudentProfileView(container: HTMLElement) {
                 .map((m) => `<option value="${m}" ${attMonthFilter === m ? 'selected' : ''}>شهر ${m}</option>`)
                 .join('')}
             </select>
-            <button type="button" class="btn btn-sm" id="p360-goto-att-btn">فتح دفتر التحضير اليومي</button>
+            ${
+              !isTeacher || teacherIdentity?.hasAttendanceDuty
+                ? `<button type="button" class="btn btn-sm" id="p360-goto-att-btn">فتح دفتر التحضير اليومي</button>`
+                : ''
+            }
           </div>
         </div>
 
@@ -666,9 +698,25 @@ export function renderStudentProfileView(container: HTMLElement) {
     <div class="student-360-sticky">
       <div class="p360-header-top">
         <div class="p360-identity">
-          <div class="p360-avatar ${student.branch === 'girls' ? 'girls' : ''}" aria-hidden="true">
-            ${escapeHtml(getInitials(student.name))}
-          </div>
+          ${(() => {
+            const stuPhoto = cloudAssets.getAsset('student_photo', student.id);
+            return `
+              <button
+                type="button"
+                id="p360-photo-btn"
+                class="p360-avatar ${student.branch === 'girls' ? 'girls' : ''}"
+                style="padding:0; border:2px solid var(--border-hairline); overflow:hidden; cursor:pointer;"
+                title="إدارة صورة الطالب ومزامنتها سحابياً"
+                aria-label="إدارة صورة الطالب"
+              >
+                ${
+                  stuPhoto
+                    ? `<img src="${escapeHtml(stuPhoto.dataUrl)}" alt="${escapeHtml(student.name)}" style="width:100%; height:100%; object-fit:cover; display:block;" />`
+                    : escapeHtml(getInitials(student.name))
+                }
+              </button>
+            `;
+          })()}
           <div style="min-width: 0;">
             <div class="toolbar-group" style="gap: 10px;">
               <h2 class="section-title" style="font-size: 1.18rem;">${escapeHtml(student.name)}</h2>
@@ -695,13 +743,19 @@ export function renderStudentProfileView(container: HTMLElement) {
           <button type="button" class="btn btn-sm btn-success" id="p360-contact-btn">
             <span>اتصال / واتساب ولي الأمر</span>
           </button>
-          <button type="button" class="btn btn-sm btn-primary" id="p360-enrollment-cert-btn">
-            ${icon('print', 14)}
-            <span>إفادة قيد</span>
-          </button>
-          <button type="button" class="btn btn-sm" id="p360-transfer-btn">
-            <span>نقل لشعبة أخرى</span>
-          </button>
+          ${
+            !isTeacher
+              ? `
+                <button type="button" class="btn btn-sm btn-primary" id="p360-enrollment-cert-btn">
+                  ${icon('print', 14)}
+                  <span>إفادة قيد</span>
+                </button>
+                <button type="button" class="btn btn-sm" id="p360-transfer-btn">
+                  <span>نقل لشعبة أخرى</span>
+                </button>
+              `
+              : ''
+          }
         </div>
       </div>
 
@@ -716,10 +770,21 @@ export function renderStudentProfileView(container: HTMLElement) {
           <span class="meta-line">آخر معدل دراسي (${escapeHtml(latestAcademic.academicYear)})</span>
           <strong class="tabular-nums status-info">${latestAcademic.gpaPct}% (${escapeHtml(latestAcademic.resultStatus)})</strong>
         </div>
-        <div class="p360-kpi-chip">
-          <span class="meta-line">الموقف المالي الصافي</span>
-          <strong class="tabular-nums ${finKpiTone}">${escapeHtml(finKpiText)}</strong>
-        </div>
+        ${
+          !isTeacher
+            ? `
+              <div class="p360-kpi-chip">
+                <span class="meta-line">الموقف المالي الصافي</span>
+                <strong class="tabular-nums ${finKpiTone}">${escapeHtml(finKpiText)}</strong>
+              </div>
+            `
+            : `
+              <div class="p360-kpi-chip">
+                <span class="meta-line">حالة القيد</span>
+                <strong class="status-${statusMeta.tone}">${escapeHtml(statusMeta.label)}</strong>
+              </div>
+            `
+        }
         <div class="p360-kpi-chip">
           <span class="meta-line">الرصيد السلوكي والانضباطي</span>
           <strong class="tabular-nums ${behaviorSum.netPoints >= 0 ? 'status-success' : 'status-danger'}">
@@ -729,7 +794,7 @@ export function renderStudentProfileView(container: HTMLElement) {
       </div>
 
       <div class="segmented p360-tabs" role="tablist" aria-label="تبويبات ملف الطالب الشامل">
-        ${TAB_ITEMS.map(
+        ${visibleTabs.map(
           (t) => `
           <button
             type="button"
@@ -753,7 +818,22 @@ export function renderStudentProfileView(container: HTMLElement) {
     });
   });
 
-  document.getElementById('p360-back-btn')?.addEventListener('click', () => store.closeStudentProfile());
+  document.getElementById('p360-back-btn')?.addEventListener('click', () => {
+    if (isTeacher) {
+      store.navigate('gradebook');
+    } else {
+      store.closeStudentProfile();
+    }
+  });
+  document.getElementById('p360-photo-btn')?.addEventListener('click', () => openStudentPhotoModal(student, container));
+  if (!cloudAssets.getAsset('student_photo', student.id) && cloudSync.snapshot.user) {
+    void cloudAssets.fetchAssetFromCloud('student_photo', student.id).then((remote) => {
+      const btn = document.getElementById('p360-photo-btn');
+      if (remote && btn) {
+        btn.innerHTML = `<img src="${escapeHtml(remote.dataUrl)}" alt="${escapeHtml(student.name)}" style="width:100%; height:100%; object-fit:cover; display:block;" />`;
+      }
+    });
+  }
   document.getElementById('p360-contact-btn')?.addEventListener('click', () => openGuardianContactModal(student));
   document.getElementById('p360-enrollment-cert-btn')?.addEventListener('click', () => openEnrollmentCertModal(student));
   document.getElementById('p360-transfer-btn')?.addEventListener('click', () => openTransferSectionModal(student));
@@ -844,6 +924,89 @@ export function renderStudentProfileView(container: HTMLElement) {
       if (!doc) return;
       openEditArchiveDocModal(student, key, doc.label, doc.status, doc.copy, doc.scan || '', doc.verified);
     });
+  });
+}
+
+function openStudentPhotoModal(student: StudentRecord, container: HTMLElement) {
+  const existing = cloudAssets.getAsset('student_photo', student.id);
+  const snap = cloudSync.snapshot;
+  const canEdit =
+    !teacherPortalStore.isTeacherMode() &&
+    (!snap.user ||
+      snap.isWorkspaceOwner ||
+      canWriteAssetKind(snap.activeRole, 'student_photo'));
+
+  openModal(
+    `صورة الطالب: ${student.name}`,
+    `
+      <div style="display:flex; flex-direction:column; align-items:center; gap:14px;">
+        <div class="p360-avatar ${student.branch === 'girls' ? 'girls' : ''}" style="width:136px; height:136px; font-size:2rem; overflow:hidden; border:2px solid var(--border-hairline);">
+          ${
+            existing
+              ? `<img src="${escapeHtml(existing.dataUrl)}" alt="${escapeHtml(student.name)}" style="width:100%; height:100%; object-fit:cover; display:block;" />`
+              : escapeHtml(getInitials(student.name))
+          }
+        </div>
+        ${
+          existing
+            ? `<div class="meta-line"><span>${escapeHtml(formatAssetSizeKb(existing.sizeBytes))}</span><span class="meta-sep">·</span><span>${existing.syncedAt ? 'متزامنة سحابياً' : 'محفوظة محلياً'}</span></div>`
+            : `<div class="meta-line">لا توجد صورة شخصية مرفوعة لهذا الطالب بعد.</div>`
+        }
+        ${
+          canEdit
+            ? `
+              <div style="display:flex; flex-wrap:wrap; gap:8px; justify-content:center;">
+                <label class="btn btn-sm btn-primary" for="p360-photo-input" style="cursor:pointer;">اختيار ورفع صورة</label>
+                <input type="file" id="p360-photo-input" accept="image/jpeg,image/png,image/webp" style="display:none;" />
+                ${existing ? `<button type="button" class="btn btn-sm btn-danger" id="p360-photo-del-btn">حذف الصورة</button>` : ''}
+              </div>
+              <div class="meta-line">تُقص وتُضغط الصورة تلقائياً (320×320 JPEG) وتُزامن بأمان داخل السحابة.</div>
+            `
+            : `<div class="meta-line">عرض فقط حسب صلاحيات دورك الحالي.</div>`
+        }
+      </div>
+    `,
+    '440px'
+  );
+
+  document.getElementById('p360-photo-input')?.addEventListener('change', async (e) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const processed = await compressImageFileToDataUrl(file, {
+        maxEdge: 320,
+        maxBytes: 45_000,
+        initialQuality: 0.82,
+        squareCrop: true,
+      });
+      const res = await cloudAssets.putAsset({
+        kind: 'student_photo',
+        targetId: student.id,
+        fileName: `${student.id}.jpg`,
+        dataUrl: processed.dataUrl,
+        width: processed.width,
+        height: processed.height,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'تعذر حفظ الصورة.');
+        return;
+      }
+      closeModal();
+      showToast(res.synced ? 'تم رفع ومزامنة صورة الطالب سحابياً' : 'تم حفظ صورة الطالب محلياً');
+      renderStudentProfileView(container);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'تعذر معالجة الصورة');
+    } finally {
+      input.value = '';
+    }
+  });
+
+  document.getElementById('p360-photo-del-btn')?.addEventListener('click', async () => {
+    await cloudAssets.deleteAsset('student_photo', student.id);
+    closeModal();
+    showToast('تم حذف صورة الطالب');
+    renderStudentProfileView(container);
   });
 }
 

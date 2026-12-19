@@ -16,6 +16,8 @@ import {
 import { closeModal, openModal, showToast } from '../core/shell';
 import { store, type AppState } from '../core/store';
 import type { StaffMember } from '../core/types';
+import { bindCloudAssetsPanel, buildCloudAssetsPanelHtml } from './cloudAssetsPanel';
+import { bindCloudMembersPanel, buildCloudMembersPanelHtml } from './cloudMembersPanel';
 import { openSubjectsManagerModal } from './subjectsModal';
 
 export type AuditTabId = 'rbac' | 'staff' | 'audit' | 'system';
@@ -471,6 +473,12 @@ export function renderAuditView(container: HTMLElement) {
         </div>
       </section>
 
+      <!-- Multi-user Cloud Accounts, Invites & RBAC -->
+      ${buildCloudMembersPanelHtml()}
+
+      <!-- Cloud Attachments, Templates & Print Preferences Sync -->
+      ${buildCloudAssetsPanelHtml()}
+
       <!-- End-of-Year Student Promotion Wizard -->
       <section class="surface-card">
         <div class="section-head">
@@ -614,7 +622,7 @@ export function renderAuditView(container: HTMLElement) {
         <button type="button" class="seg-btn ${activeTab === 'rbac' ? 'active' : ''}" data-grc-tab="rbac">1. الأدوار والإسناد الأكاديمي</button>
         <button type="button" class="seg-btn ${activeTab === 'staff' ? 'active' : ''}" data-grc-tab="staff">2. جلسات وحسابات الكادر</button>
         <button type="button" class="seg-btn ${activeTab === 'audit' ? 'active' : ''}" data-grc-tab="audit">3. سجل التدقيق الجنائي (${s.forensicLogs.length})</button>
-        <button type="button" class="seg-btn ${activeTab === 'system' ? 'active' : ''}" data-grc-tab="system">4. السحابة والنسخ الاحتياطي وترحيل العام</button>
+        <button type="button" class="seg-btn ${activeTab === 'system' ? 'active' : ''}" data-grc-tab="system">4. السحابة والحسابات والصلاحيات</button>
       </div>
       <div class="toolbar-group">
         <button type="button" class="btn btn-sm" id="grc-goto-staff-dir">${icon('staff', 14)}<span>دليل المدرسين والكادر</span></button>
@@ -918,6 +926,11 @@ export function renderAuditView(container: HTMLElement) {
     }
     renderAuditView(container);
   });
+
+  if (activeTab === 'system') {
+    bindCloudMembersPanel(container, () => renderAuditView(container));
+    bindCloudAssetsPanel(container, () => renderAuditView(container));
+  }
 
   document.getElementById('sys-download-backup-btn')?.addEventListener('click', () => {
     const json = serializeSchoolBackup(store.state);

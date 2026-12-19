@@ -1,3 +1,5 @@
+import { filterStudentsForMember } from '../core/cloudRbac';
+import { cloudSync } from '../core/cloudSync';
 import { icon } from '../core/icons';
 import {
   CLASS_SECTION_LETTERS,
@@ -28,16 +30,24 @@ export function renderStudentsView(container: HTMLElement) {
   const s = store.state;
   const statuses: Array<'الكل' | StudentStatus> = ['الكل', 'مستجد', 'معيد', 'وافد', 'منقول', 'مستبعد'];
 
+  const activeMember = cloudSync.snapshot.user ? cloudSync.snapshot.activeMember : null;
+  const isScopedTeacher =
+    activeMember?.role === 'teacher' && activeMember.assignedGrades.length > 0;
+  const scopedStudents = filterStudentsForMember(s.students, activeMember);
+  const scopedClasses = isScopedTeacher
+    ? s.classes.filter((c) => activeMember.assignedGrades.includes(c.code))
+    : s.classes;
+
   const phoneCounts: Record<string, number> = {};
-  for (const st of s.students) {
+  for (const st of scopedStudents) {
     phoneCounts[st.guardianPhone] = (phoneCounts[st.guardianPhone] || 0) + 1;
   }
 
-  if (gradeFilter !== 'all' && !s.classes.some((c) => c.code === gradeFilter)) {
+  if (gradeFilter !== 'all' && !scopedClasses.some((c) => c.code === gradeFilter)) {
     gradeFilter = 'all';
   }
 
-  const filtered = s.students.filter((st) => {
+  const filtered = scopedStudents.filter((st) => {
     if (activeFilter !== 'الكل') {
       if (activeFilter === 'معيد') {
         if (st.status !== 'معيد' && !st.isTransferredRepeater) return false;
@@ -59,6 +69,11 @@ export function renderStudentsView(container: HTMLElement) {
   const isControlAllowed = s.currentRole === 'principal' || s.currentRole === 'supervisor';
 
   container.innerHTML = `
+    ${
+      isScopedTeacher
+        ? `<div class="notice-banner notice-info" style="margin-bottom: 12px;"><span>نطاق عرض المعلم: تظهر فقط الصفوف والطلاب المسندة إليك (${escapeHtml(activeMember.assignedGrades.join('، '))}).</span></div>`
+        : ''
+    }
     <!-- Live Status Filter Bar -->
     <section class="toolbar">
       <div class="segmented" role="tablist" aria-label="تصفية الطلاب حسب حالة القيد">
@@ -66,10 +81,10 @@ export function renderStudentsView(container: HTMLElement) {
           .map((st) => {
             const count =
               st === 'الكل'
-                ? s.students.length
+                ? scopedStudents.length
                 : st === 'معيد'
-                  ? s.students.filter((x) => x.status === 'معيد' || Boolean(x.isTransferredRepeater)).length
-                  : s.students.filter((x) => x.status === st).length;
+                  ? scopedStudents.filter((x) => x.status === 'معيد' || Boolean(x.isTransferredRepeater)).length
+                  : scopedStudents.filter((x) => x.status === st).length;
             return `
             <button type="button" class="seg-btn ${activeFilter === st ? 'active' : ''}" data-filter="${st}">
               <span>${st}</span>
@@ -92,7 +107,7 @@ export function renderStudentsView(container: HTMLElement) {
     <section class="surface-card" aria-label="الصفوف والشعب الدراسية">
       <div class="section-head">
         <div>
-          <h2 class="section-title" style="font-size: var(--text-base);">الصفوف والشعب الدراسية (${s.classes.length})</h2>
+          <h2 class="section-title" style="font-size: var(--text-base);">الصفوف والشعب الدراسية (${scopedClasses.length})</h2>
           <div class="meta-line">اضغط على أي صف دراسي في الشاشة لتعديل بياناته أو موقعه أو فرعه أو مواده</div>
         </div>
         <div class="toolbar-group">
@@ -100,9 +115,9 @@ export function renderStudentsView(container: HTMLElement) {
         </div>
       </div>
       <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(235px, 1fr)); gap: 10px;">
-        ${s.classes
+        ${scopedClasses
           .map((cls) => {
-            const clsCount = s.students.filter((st) => st.grade === cls.code).length;
+            const clsCount = scopedStudents.filter((st) => st.grade === cls.code).length;
             const isSelected = gradeFilter === cls.code;
             return `
               <button
@@ -140,10 +155,10 @@ export function renderStudentsView(container: HTMLElement) {
         <div class="toolbar-group">
           <input id="stu-search-input" type="search" class="ctrl" style="min-width: 220px;" value="${escapeHtml(searchQuery)}" placeholder="بحث بالاسم، الجلوس، هاتف ولي الأمر..." aria-label="بحث في سجل الطلاب" />
           <select id="stu-grade-filter" class="ctrl" aria-label="تصفية حسب الصف الدراسي">
-            <option value="all" ${gradeFilter === 'all' ? 'selected' : ''}>كل الصفوف والشعب (${s.classes.length})</option>
-            ${s.classes
+            <option value="all" ${gradeFilter === 'all' ? 'selected' : ''}>كل الصفوف والشعب (${scopedClasses.length})</option>
+            ${scopedClasses
               .map((cls) => {
-                const clsCount = s.students.filter((st) => st.grade === cls.code).length;
+                const clsCount = scopedStudents.filter((st) => st.grade === cls.code).length;
                 return `<option value="${escapeHtml(cls.code)}" ${gradeFilter === cls.code ? 'selected' : ''}>${escapeHtml(cls.label)} (${clsCount})</option>`;
               })
               .join('')}

@@ -1,3 +1,4 @@
+import { CLOUD_ROLE_META, canAccessRouteForCloudRole } from './cloudRbac';
 import { cloudSync } from './cloudSync';
 import {
   filterOmniboxEntities,
@@ -13,6 +14,8 @@ import {
 import { escapeHtml } from './logic';
 import { pwa } from './pwa';
 import { store } from './store';
+import { getTeacherScopedStudents } from './teacherPortalLogic';
+import { teacherPortalStore } from './teacherPortalStore';
 import type { RouteId } from './types';
 
 export type NavGroup =
@@ -51,7 +54,16 @@ export const NAV_ITEMS: NavEntry[] = [
   { id: 'audit', label: 'الحوكمة والتدقيق الجنائي', shortLabel: 'الحوكمة', icon: 'audit', group: 'الأدوات والحوكمة' },
 ];
 
+export const TEACHER_NAV_ITEMS: NavEntry[] = [
+  { id: 'dashboard', label: 'لوحة المعلم', shortLabel: 'الرئيسية', icon: 'dashboard', group: 'لوحة التحكم' },
+  { id: 'gradebook', label: 'دفتر درجاتي', shortLabel: 'الدرجات', icon: 'gradebook', group: 'شؤون الطلاب' },
+  { id: 'attendance', label: 'حضور شعبي', shortLabel: 'الحضور', icon: 'attendance', group: 'شؤون الطلاب' },
+  { id: 'staffTimetable', label: 'جدولي ومراقبتي', shortLabel: 'جدولي', icon: 'timetable', group: 'شؤون المدرسين والكادر' },
+  { id: 'reports', label: 'تقاريري الخاصة', shortLabel: 'تقاريري', icon: 'reports', group: 'الأدوات والحوكمة' },
+];
+
 const MOBILE_PRIMARY_IDS: RouteId[] = ['dashboard', 'students', 'staff', 'finance'];
+const TEACHER_MOBILE_PRIMARY_IDS: RouteId[] = ['dashboard', 'gradebook', 'attendance', 'staffTimetable'];
 let omniboxFocusTimer: number | null = null;
 
 export function showToast(message: string) {
@@ -96,6 +108,13 @@ export function closeModal() {
 export function openCloudAccountModal() {
   const snap = cloudSync.snapshot;
   const user = snap.user;
+  const roleLabel = snap.activeRole ? CLOUD_ROLE_META[snap.activeRole].label : 'غير محدد';
+  const roleScopeNote =
+    snap.activeMember?.role === 'teacher' && snap.activeMember.assignedGrades.length > 0
+      ? `الصفوف المسندة: ${snap.activeMember.assignedGrades.join('، ')}`
+      : snap.activeRole
+        ? CLOUD_ROLE_META[snap.activeRole].shortDesc
+        : '';
   const statusLabel = !user
     ? 'غير متصل بحساب Google — البيانات محفوظة محلياً على هذا الجهاز'
     : snap.status === 'syncing'
@@ -108,6 +127,34 @@ export function openCloudAccountModal() {
             ? `تنبيه مزامنة: ${snap.lastError || 'تحقق من الاتصال'}`
             : 'جاهز للمزامنة السحابية';
 
+  const pendingInvitesHtml =
+    user && snap.pendingUserInvites.length > 0
+      ? `
+        <div class="desk-tile" style="margin-top: 10px;">
+          <div style="font-weight: 800; font-size: var(--text-sm); margin-bottom: 6px;">
+            دعوات مدرسية معلّقة لبريدك (${snap.pendingUserInvites.length})
+          </div>
+          <div class="divided-list">
+            ${snap.pendingUserInvites
+              .map(
+                (inv) => `
+              <div class="divided-row">
+                <div>
+                  <strong>${escapeHtml(inv.schoolName || 'مدرسة')}</strong>
+                  <div class="meta-line"><span>الدور: ${escapeHtml(CLOUD_ROLE_META[inv.role].label)}</span></div>
+                </div>
+                <button type="button" class="btn btn-sm btn-success" data-modal-accept-ws="${escapeHtml(inv.workspaceId)}" data-modal-accept-inv="${escapeHtml(inv.inviteId)}">قبول والانضمام</button>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+      : '';
+
+  const showManageBtn = !user || cloudSync.canManageMembers();
+
   openModal(
     'الحساب السحابي والمزامنة (Firebase)',
     user
@@ -116,12 +163,22 @@ export function openCloudAccountModal() {
           <div>
             <strong>${escapeHtml(user.displayName || 'مستخدم المنظومة')}</strong>
             <div class="meta-line"><span>${escapeHtml(user.email || '')}</span><span class="meta-sep">·</span><span>${escapeHtml(statusLabel)}</span></div>
+            <div class="meta-line" style="margin-top: 4px;">
+              <strong>الدور السحابي: ${escapeHtml(roleLabel)}</strong>
+              ${snap.workspaceSchoolName ? `<span class="meta-sep">·</span><span>${escapeHtml(snap.workspaceSchoolName)}</span>` : ''}
+            </div>
+            ${roleScopeNote ? `<div class="meta-line"><span>${escapeHtml(roleScopeNote)}</span></div>` : ''}
           </div>
         </div>
-        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+        ${pendingInvitesHtml}
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">
           <button type="button" class="btn btn-primary" id="cloud-push-btn">حفظ ورفع للسحابة الآن</button>
           <button type="button" class="btn" id="cloud-pull-btn">استرداد البيانات من السحابة</button>
-          <button type="button" class="btn" id="cloud-open-backup-btn">النسخ الاحتياطي وترحيل العام</button>
+          ${
+            showManageBtn
+              ? `<button type="button" class="btn" id="cloud-open-backup-btn">إدارة حسابات الموظفين والصلاحيات</button>`
+              : `<button type="button" class="btn" id="cloud-open-backup-btn">السحابة والحسابات</button>`
+          }
           <button type="button" class="btn btn-danger" id="cloud-signout-btn">تسجيل الخروج</button>
         </div>
       `
@@ -129,15 +186,15 @@ export function openCloudAccountModal() {
         <div class="notice-banner notice-info">
           <div>
             <strong>العمل المحلي نشط حالياً</strong>
-            <div class="meta-line"><span>سجّل الدخول بحساب Google لمزامنة بيانات الطلاب والمدرسين والدرجات والمالية بأمان عبر السحابة والأجهزة المتعددة.</span></div>
+            <div class="meta-line"><span>سجّل الدخول بحساب Google لمزامنة بيانات الطلاب والمدرسين والدرجات والمالية بأمان عبر السحابة والأجهزة المتعددة، أو للانضمام إلى مدرسة مدعو إليها.</span></div>
           </div>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:8px;">
           <button type="button" class="btn btn-primary" id="cloud-signin-btn">تسجيل الدخول بحساب Google</button>
-          <button type="button" class="btn" id="cloud-open-backup-btn">النسخ الاحتياطي وترحيل العام</button>
+          <button type="button" class="btn" id="cloud-open-backup-btn">الحسابات والنسخ الاحتياطي</button>
         </div>
       `,
-    '540px'
+    '560px'
   );
 
   document.getElementById('cloud-signin-btn')?.addEventListener('click', async () => {
@@ -160,7 +217,7 @@ export function openCloudAccountModal() {
     showToast('جاري حفظ البيانات في السحابة...');
     const res = await cloudSync.pushWorkspace();
     if (res.ok) {
-      showToast('تم حفظ جميع بيانات المدرسة في قاعدة البيانات السحابية بنجاح');
+      showToast('تم حفظ البيانات المصرّح بها في قاعدة البيانات السحابية بنجاح');
       openCloudAccountModal();
     } else {
       showToast(res.error || 'تعذر الرفع للسحابة');
@@ -179,6 +236,22 @@ export function openCloudAccountModal() {
     }
   });
 
+  document.querySelectorAll<HTMLButtonElement>('[data-modal-accept-ws]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const wsId = btn.dataset.modalAcceptWs || '';
+      const invId = btn.dataset.modalAcceptInv || '';
+      btn.disabled = true;
+      const res = await cloudSync.acceptInvite(wsId, invId);
+      if (res.ok) {
+        closeModal();
+        showToast('تم قبول الدعوة والانضمام للمدرسة بنجاح');
+      } else {
+        btn.disabled = false;
+        showToast(res.error || 'تعذر قبول الدعوة');
+      }
+    });
+  });
+
   document.getElementById('cloud-open-backup-btn')?.addEventListener('click', () => {
     closeModal();
     void import('../views/auditView').then((mod) => {
@@ -189,19 +262,29 @@ export function openCloudAccountModal() {
 }
 
 export function openOmnibox() {
+  const isTeacher = teacherPortalStore.isTeacherMode();
+  const teacherIdentity = isTeacher ? teacherPortalStore.getActiveIdentity() : null;
+  const searchStudents = teacherIdentity
+    ? getTeacherScopedStudents(store.state.students, teacherIdentity)
+    : store.state.students;
+
   const dialog = openModal(
-    'البحث الشامل السريع (مفصول حسب الفئة)',
+    isTeacher ? 'بحث سريع في طلاب شعبي' : 'البحث الشامل السريع (مفصول حسب الفئة)',
     `
-      <div class="toolbar" style="margin-bottom: 8px;">
-        <div class="segmented" role="tablist" aria-label="تصفية نطاق البحث">
-          <button type="button" class="seg-btn active" data-omni-scope="all">الكل</button>
-          <button type="button" class="seg-btn" data-omni-scope="students">الطلاب فقط</button>
-          <button type="button" class="seg-btn" data-omni-scope="staff">المدرسون والكادر فقط</button>
-        </div>
-      </div>
+      ${
+        isTeacher
+          ? ''
+          : `<div class="toolbar" style="margin-bottom: 8px;">
+              <div class="segmented" role="tablist" aria-label="تصفية نطاق البحث">
+                <button type="button" class="seg-btn active" data-omni-scope="all">الكل</button>
+                <button type="button" class="seg-btn" data-omni-scope="students">الطلاب فقط</button>
+                <button type="button" class="seg-btn" data-omni-scope="staff">المدرسون والكادر فقط</button>
+              </div>
+            </div>`
+      }
       <div class="form-field">
-        <label for="omnibox-query">ابحث باسم الطالب، الرقم الأكاديمي، رقم الجلوس، أو بيانات المدرس / الموظف</label>
-        <input id="omnibox-query" type="search" class="ctrl" placeholder="مثال: عمر الحربي، 1001، فهد الدوسري..." />
+        <label for="omnibox-query">${isTeacher ? 'ابحث باسم الطالب أو رقم الجلوس ضمن شعبك فقط' : 'ابحث باسم الطالب، الرقم الأكاديمي، رقم الجلوس، أو بيانات المدرس / الموظف'}</label>
+        <input id="omnibox-query" type="search" class="ctrl" placeholder="مثال: عمر الحربي، 1001..." />
       </div>
       <div id="omnibox-results" style="max-height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;"></div>
     `,
@@ -213,12 +296,12 @@ export function openOmnibox() {
   const resultsEl = document.getElementById('omnibox-results');
   if (!input || !resultsEl) return;
 
-  let currentScope: OmniboxScope = 'all';
+  let currentScope: OmniboxScope = isTeacher ? 'students' : 'all';
 
   const renderResults = (q: string) => {
     const { students: matchedStudents, staff: matchedStaff } = filterOmniboxEntities({
-      students: store.state.students,
-      staff: store.state.staff,
+      students: searchStudents,
+      staff: isTeacher ? [] : store.state.staff,
       query: q,
       scope: currentScope,
     });
@@ -228,27 +311,38 @@ export function openOmnibox() {
     if (currentScope !== 'staff') {
       const studentRows = matchedStudents
         .map((s) => {
-          const bal = store.getStudentBalance(s.id);
-          const balText =
-            bal.dir === 'alayh'
-              ? `عليه ${bal.absBal.toLocaleString()} ${bal.sym}`
-              : bal.dir === 'lahu'
-                ? `له ${bal.absBal.toLocaleString()} ${bal.sym}`
-                : 'خالص الذمة';
+          const metaBalHtml = isTeacher
+            ? `<span>${escapeHtml(s.grade)}</span>${s.seat ? `<span class="meta-sep">·</span><span class="tabular-nums">جلوس: ${s.seat}</span>` : ''}`
+            : (() => {
+                const bal = store.getStudentBalance(s.id);
+                const balText =
+                  bal.dir === 'alayh'
+                    ? `عليه ${bal.absBal.toLocaleString()} ${bal.sym}`
+                    : bal.dir === 'lahu'
+                      ? `له ${bal.absBal.toLocaleString()} ${bal.sym}`
+                      : 'خالص الذمة';
+                return `
+                  <span class="status-info">طالب</span><span class="meta-sep">·</span>
+                  <span class="tabular-nums">${escapeHtml(s.id)}</span><span class="meta-sep">·</span>
+                  <span>${escapeHtml(s.grade)}</span><span class="meta-sep">·</span>
+                  <span>${escapeHtml(balText)}</span>
+                `;
+              })();
           return `
             <div class="divided-row">
               <div>
                 <button type="button" class="student-link-btn" data-open-student="${escapeHtml(s.id)}">${escapeHtml(s.name)}</button>
                 <div class="meta-line">
-                  <span class="status-info">طالب</span><span class="meta-sep">·</span>
-                  <span class="tabular-nums">${escapeHtml(s.id)}</span><span class="meta-sep">·</span>
-                  <span>${escapeHtml(s.grade)}</span><span class="meta-sep">·</span>
-                  <span>${escapeHtml(balText)}</span>
+                  ${metaBalHtml}
                 </div>
               </div>
               <div class="toolbar-group">
-                <button type="button" class="btn btn-sm btn-primary" data-open-student="${escapeHtml(s.id)}">ملف الطالب</button>
-                <button type="button" class="btn btn-sm" data-jump-route="attendance">حضور الطلاب</button>
+                <button type="button" class="btn btn-sm btn-primary" data-open-student="${escapeHtml(s.id)}">${isTeacher ? 'عرض البطاقة' : 'ملف الطالب'}</button>
+                ${
+                  isTeacher
+                    ? `<button type="button" class="btn btn-sm" data-jump-route="gradebook">دفتر درجاتي</button>`
+                    : `<button type="button" class="btn btn-sm" data-jump-route="attendance">حضور الطلاب</button>`
+                }
               </div>
             </div>
           `;
@@ -368,19 +462,43 @@ export function renderShellFrame(activeRoute: RouteId): {
   const isSidebarCollapsed = readSidebarCollapsed();
   const sidebarToggleMeta = getSidebarToggleMeta(isSidebarCollapsed);
 
+  const isTeacher = teacherPortalStore.isTeacherMode();
+  const teacherIdentity = isTeacher ? teacherPortalStore.getActiveIdentity() : null;
+  const isCloudRestrictedTeacher =
+    Boolean(cloudSync.snapshot.user && !cloudSync.snapshot.isWorkspaceOwner && cloudSync.snapshot.activeRole === 'teacher');
+
   const sidebarHighlightRoute: RouteId =
     activeRoute === 'studentProfile'
-      ? 'students'
+      ? isTeacher ? 'gradebook' : 'students'
       : activeRoute === 'staffProfile'
         ? 'staff'
         : activeRoute;
-  const domainMeta = getEntityDomainMeta(activeRoute);
+  const domainMeta = isTeacher
+    ? { label: `بوابة المدرس · ${teacherIdentity?.displayName || ''}` }
+    : getEntityDomainMeta(activeRoute);
+
+  const restrictedRole =
+    cloudSync.snapshot.user && !cloudSync.snapshot.isWorkspaceOwner
+      ? cloudSync.snapshot.activeRole
+      : null;
+
+  const visibleNavItems = isTeacher
+    ? TEACHER_NAV_ITEMS.filter(
+        (item) => item.id !== 'attendance' || Boolean(teacherIdentity?.hasAttendanceDuty)
+      )
+    : restrictedRole
+      ? NAV_ITEMS.filter((item) => canAccessRouteForCloudRole(restrictedRole, item.id))
+      : NAV_ITEMS;
+
   const activeEntry =
     activeRoute === 'studentProfile'
-      ? { id: 'studentProfile' as RouteId, label: 'ملف الطالب الشامل (360°)' }
+      ? { id: 'studentProfile' as RouteId, label: isTeacher ? 'بطاقة الطالب (للقراءة فقط)' : 'ملف الطالب الشامل (360°)' }
       : activeRoute === 'staffProfile'
         ? { id: 'staffProfile' as RouteId, label: 'ملف الموظف / المدرس الشامل (360°)' }
-        : NAV_ITEMS.find((n) => n.id === activeRoute) || NAV_ITEMS[0];
+        : visibleNavItems.find((n) => n.id === activeRoute) ||
+          NAV_ITEMS.find((n) => n.id === activeRoute) ||
+          NAV_ITEMS[0];
+
   const groups: NavGroup[] = [
     'لوحة التحكم',
     'شؤون الطلاب',
@@ -389,14 +507,16 @@ export function renderShellFrame(activeRoute: RouteId): {
     'الأدوات والحوكمة',
   ];
 
-  const sidebarHtml = groups
-    .map((g) => {
-      const items = NAV_ITEMS.filter((n) => n.group === g);
-      return `
+  const visibleMobileIds = (isTeacher ? TEACHER_MOBILE_PRIMARY_IDS : MOBILE_PRIMARY_IDS).filter((id) =>
+    visibleNavItems.some((item) => item.id === id)
+  );
+
+  const sidebarHtml = isTeacher
+    ? `
         <div>
-          <div class="nav-group-label">${g}</div>
+          <div class="nav-group-label">مساحة عمل المعلم</div>
           <div class="nav-list">
-            ${items
+            ${visibleNavItems
               .map(
                 (item) => `
               <button
@@ -413,13 +533,40 @@ export function renderShellFrame(activeRoute: RouteId): {
               .join('')}
           </div>
         </div>
-      `;
-    })
-    .join('');
+      `
+    : groups
+        .map((g) => {
+          const items = visibleNavItems.filter((n) => n.group === g);
+          if (items.length === 0) return '';
+          return `
+            <div>
+              <div class="nav-group-label">${g}</div>
+              <div class="nav-list">
+                ${items
+                  .map(
+                    (item) => `
+                  <button
+                    type="button"
+                    class="nav-item ${item.id === sidebarHighlightRoute ? 'active' : ''}"
+                    data-route="${item.id}"
+                    aria-current="${item.id === sidebarHighlightRoute ? 'page' : 'false'}"
+                  >
+                    ${icon(item.icon, 18)}
+                    <span class="nav-item-text">${escapeHtml(item.label)}</span>
+                  </button>
+                `
+                  )
+                  .join('')}
+              </div>
+            </div>
+          `;
+        })
+        .join('');
 
-  const mobileBarButtons = MOBILE_PRIMARY_IDS.map((id) => {
-    const item = NAV_ITEMS.find((n) => n.id === id)!;
-    return `
+  const mobileBarButtons = visibleMobileIds
+    .map((id) => {
+      const item = visibleNavItems.find((n) => n.id === id)!;
+      return `
       <button
         type="button"
         class="mobile-nav-btn ${sidebarHighlightRoute === item.id ? 'active' : ''}"
@@ -429,9 +576,10 @@ export function renderShellFrame(activeRoute: RouteId): {
         <span>${escapeHtml(item.shortLabel)}</span>
       </button>
     `;
-  }).join('');
+    })
+    .join('');
 
-  const isDrawerRouteActive = !MOBILE_PRIMARY_IDS.includes(sidebarHighlightRoute);
+  const isDrawerRouteActive = !visibleMobileIds.includes(sidebarHighlightRoute);
 
   const impersonationBanner = store.state.impersonating
     ? `
@@ -447,10 +595,18 @@ export function renderShellFrame(activeRoute: RouteId): {
       <aside class="sidebar" id="app-sidebar" aria-label="القائمة الرئيسية">
         <div class="sidebar-brand">
           <div class="brand-mark" aria-hidden="true">${icon('shield', 19)}</div>
-          <span class="brand-name">منظومة المدرسة</span>
+          <span class="brand-name">${isTeacher ? 'بوابة المعلم' : 'منظومة المدرسة'}</span>
         </div>
         <nav class="nav-groups">${sidebarHtml}</nav>
         <div class="sidebar-footer" style="display:flex;flex-direction:column;gap:6px;">
+          ${
+            isTeacher && !isCloudRestrictedTeacher
+              ? `<button type="button" class="btn btn-sm" id="exit-teacher-preview-btn">
+                  ${icon('arrowRight', 16)}
+                  <span>العودة لوضع الإدارة</span>
+                </button>`
+              : ''
+          }
           <button
             type="button"
             class="btn btn-sm btn-primary"
@@ -491,7 +647,7 @@ export function renderShellFrame(activeRoute: RouteId): {
             <button type="button" class="omnibox-btn" id="open-omnibox-btn">
               <span class="omnibox-label">
                 ${icon('search', 16)}
-                <span>بحث سريع عن طالب، موظف، أو رقم جلوس...</span>
+                <span>${isTeacher ? 'بحث سريع في طلاب شعبي...' : 'بحث سريع عن طالب، موظف، أو رقم جلوس...'}</span>
               </span>
               <span class="kbd-chip">Ctrl+K</span>
             </button>
@@ -504,18 +660,25 @@ export function renderShellFrame(activeRoute: RouteId): {
             <button type="button" class="btn btn-sm mobile-only btn-icon" id="mobile-theme-btn" aria-label="تبديل المظهر">
               ${icon(store.state.theme === 'dark' ? 'sun' : 'moon', 17)}
             </button>
-            <button type="button" class="btn btn-sm" id="topbar-cloud-btn" aria-label="الحساب السحابي والمزامنة">
-              ${icon('wifi', 15)}
-              <span id="topbar-cloud-label">${
-                cloudSync.snapshot.user
-                  ? escapeHtml(cloudSync.snapshot.user.displayName?.split(' ')[0] || 'متزامن')
-                  : 'دخول / السحابة'
-              }</span>
-            </button>
-            <button type="button" class="btn btn-primary btn-sm" id="topbar-quick-report-btn" aria-label="تصدير سريع">
-              ${icon('print', 15)}
-              <span class="quick-report-label">تصدير سريع</span>
-            </button>
+            ${
+              isTeacher
+                ? `<button type="button" class="btn btn-primary btn-sm" id="topbar-teacher-sync-btn" aria-label="إرسال التعديلات للكنترول">
+                    ${icon('upload', 15)}
+                    <span class="quick-report-label">إرسال التعديلات للكنترول${store.state.offlineQueueCount > 0 ? ` (${store.state.offlineQueueCount})` : ''}</span>
+                  </button>`
+                : `<button type="button" class="btn btn-sm" id="topbar-cloud-btn" aria-label="الحساب السحابي والمزامنة">
+                    ${icon('wifi', 15)}
+                    <span id="topbar-cloud-label">${
+                      cloudSync.snapshot.user
+                        ? escapeHtml(cloudSync.snapshot.user.displayName?.split(' ')[0] || 'متزامن')
+                        : 'دخول / السحابة'
+                    }</span>
+                  </button>
+                  <button type="button" class="btn btn-primary btn-sm" id="topbar-quick-report-btn" aria-label="تصدير سريع">
+                    ${icon('print', 15)}
+                    <span class="quick-report-label">تصدير سريع</span>
+                  </button>`
+            }
           </div>
         </header>
 
@@ -546,11 +709,11 @@ export function renderShellFrame(activeRoute: RouteId): {
       <div class="mobile-drawer-sheet" role="dialog" aria-label="جميع شاشات المنظومة">
         <div class="drawer-handle"></div>
         <div class="section-head" style="margin-bottom: 12px;">
-          <h2 class="section-title">جميع وحدات المنظومة (${NAV_ITEMS.length} شاشة)</h2>
+          <h2 class="section-title">جميع وحدات المنظومة (${visibleNavItems.length} شاشة)</h2>
           <button type="button" class="btn btn-sm" id="close-drawer-btn">إغلاق</button>
         </div>
         <div class="drawer-grid">
-          ${NAV_ITEMS.map(
+          ${visibleNavItems.map(
             (item) => `
             <button type="button" class="btn ${item.id === activeRoute ? 'btn-primary' : ''}" data-route="${item.id}" style="justify-content: flex-start;">
               ${icon(item.icon, 16)}
@@ -598,6 +761,21 @@ export function renderShellFrame(activeRoute: RouteId): {
   // Quick report CTA in header
   document.getElementById('topbar-quick-report-btn')?.addEventListener('click', () => {
     store.navigate('reports');
+  });
+
+  // Teacher single sync action in header
+  document.getElementById('topbar-teacher-sync-btn')?.addEventListener('click', () => {
+    void import('../views/teacherSyncModal').then((mod) => mod.openTeacherSyncModal());
+  });
+
+  // Exit local teacher preview back to admin
+  document.getElementById('exit-teacher-preview-btn')?.addEventListener('click', () => {
+    store.update((d) => {
+      d.currentRole = 'principal';
+      d.impersonating = null;
+    });
+    store.navigate('dashboard');
+    showToast('تمت العودة إلى واجهة الإدارة');
   });
 
   // Cloud account & sync modal trigger
