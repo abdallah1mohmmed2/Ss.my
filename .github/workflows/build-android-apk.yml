@@ -102,9 +102,22 @@ jobs:
               }
           }
 
-          // Keep signing configuration inside normal project evaluation.
-          // Avoid afterEvaluate: Android Gradle Plugin may already have read storeFile.
-          println("Permanent release signing configured during Android project evaluation.")
+          // Finalize the Android DSL before AGP creates release variant tasks.
+          androidComponents.finalizeDsl { androidExtension ->
+              def releaseSigning = androidExtension.signingConfigs.findByName("release")
+              if (releaseSigning == null) {
+                  releaseSigning = androidExtension.signingConfigs.create("release")
+              }
+              releaseSigning.storeFile = project.file("madrasati-release.jks")
+              releaseSigning.storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+              releaseSigning.keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+              releaseSigning.keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+              androidExtension.buildTypes.getByName("release").signingConfig = releaseSigning
+              println("Finalized release signing keystore: " + releaseSigning.storeFile)
+              if (releaseSigning.storeFile == null || !releaseSigning.storeFile.isFile()) {
+                  throw new GradleException("Permanent release keystore is missing at finalized Android DSL stage")
+              }
+          }
           """
           s += signing_block
           p.write_text(s)
