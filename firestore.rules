@@ -1,0 +1,242 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'mohmmed1abdallah2@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isWorkspaceOwner(workspaceId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+        get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidUserProfile(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role is string && data.role in ['principal', 'supervisor', 'accountant', 'teacher']
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspace(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200
+        && data.academicYearLabel is string && data.academicYearLabel.size() >= 1 && data.academicYearLabel.size() <= 60
+        && (!('letterhead' in data) || data.letterhead is map)
+        && data.schemaVersion is number && data.schemaVersion >= 1 && data.schemaVersion <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentDoc(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 64
+        && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.data is map
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStaffDoc(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 64
+        && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.data is map
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRecordDoc(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.kind is string && data.kind.size() >= 1 && data.kind.size() <= 64
+        && data.kind.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.payload is map
+        && data.updatedAt is timestamp;
+    }
+
+    // Connectivity probe doc (read-only for signed-in users)
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Read-only admin marker collection (never writable by clients)
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+    }
+
+    // Non-PII user profiles
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().keys().hasAll(['uid', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'displayName', 'role', 'photoURL', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().role == 'teacher' || isAdmin());
+      allow update: if isVerified() && isValidId(userId) && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+
+      // Isolated PII subcollection
+      match /private/{docId} {
+        allow get: if isValidId(userId) && docId == 'info' && (isOwner(userId) || isAdmin());
+        allow create: if isVerified() && isValidId(userId) && docId == 'info' && isOwner(userId)
+          && isValidUserPrivateInfo(incoming())
+          && incoming().keys().hasAll(['uid', 'email', 'updatedAt'])
+          && incoming().keys().hasOnly(['uid', 'email', 'updatedAt'])
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified() && isValidId(userId) && docId == 'info' && isOwner(userId)
+          && isValidUserPrivateInfo(incoming())
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if isAdmin() && isValidId(userId) && docId == 'info';
+      }
+    }
+
+    // School workspaces
+    match /workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(workspaceId)
+        && isValidWorkspace(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().keys().hasAll(['ownerId', 'schoolName', 'academicYearLabel', 'schemaVersion', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'schoolName', 'academicYearLabel', 'letterhead', 'schemaVersion', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(workspaceId)
+        && isValidWorkspace(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['schoolName', 'academicYearLabel', 'letterhead', 'schemaVersion', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
+
+      // Separated Students subcollection
+      match /students/{studentId} {
+        allow get: if isValidId(workspaceId) && isValidId(studentId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(studentId)
+          && isValidStudentDoc(incoming())
+          && incoming().ownerId == request.auth.uid
+          && incoming().id == studentId
+          && incoming().keys().hasAll(['ownerId', 'id', 'data', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'id', 'data', 'updatedAt'])
+          && incoming().updatedAt == request.time
+          && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow update: if isVerified() && isValidId(workspaceId) && isValidId(studentId)
+          && isValidStudentDoc(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && (isWorkspaceOwner(workspaceId) || isAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['data', 'updatedAt']);
+        allow delete: if isVerified() && isValidId(workspaceId) && isValidId(studentId)
+          && (isWorkspaceOwner(workspaceId) || isAdmin());
+      }
+
+      // Separated Teachers & Staff subcollection
+      match /staff/{staffId} {
+        allow get: if isValidId(workspaceId) && isValidId(staffId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(staffId)
+          && isValidStaffDoc(incoming())
+          && incoming().ownerId == request.auth.uid
+          && incoming().id == staffId
+          && incoming().keys().hasAll(['ownerId', 'id', 'data', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'id', 'data', 'updatedAt'])
+          && incoming().updatedAt == request.time
+          && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow update: if isVerified() && isValidId(workspaceId) && isValidId(staffId)
+          && isValidStaffDoc(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && (isWorkspaceOwner(workspaceId) || isAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['data', 'updatedAt']);
+        allow delete: if isVerified() && isValidId(workspaceId) && isValidId(staffId)
+          && (isWorkspaceOwner(workspaceId) || isAdmin());
+      }
+
+      // Domain state records subcollection (native Maps and Lists)
+      match /records/{recordKey} {
+        allow get: if isValidId(workspaceId) && isValidId(recordKey) && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(recordKey)
+          && isValidRecordDoc(incoming())
+          && incoming().ownerId == request.auth.uid
+          && incoming().kind == recordKey
+          && incoming().keys().hasAll(['ownerId', 'kind', 'payload', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'kind', 'payload', 'updatedAt'])
+          && incoming().updatedAt == request.time
+          && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow update: if isVerified() && isValidId(workspaceId) && isValidId(recordKey)
+          && isValidRecordDoc(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().kind == existing().kind
+          && incoming().updatedAt == request.time
+          && (isWorkspaceOwner(workspaceId) || isAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['payload', 'updatedAt']);
+        allow delete: if isVerified() && isValidId(workspaceId) && isValidId(recordKey)
+          && (isWorkspaceOwner(workspaceId) || isAdmin());
+      }
+    }
+  }
+}
