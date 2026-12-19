@@ -25,6 +25,42 @@
   </head>
   <body>
     <div id="app"></div>
+    <script>
+      (function () {
+        function reportStartupFailure(message) {
+          var root = document.getElementById('app');
+          if (!root) return;
+          var panel = document.getElementById('startup-diagnostic');
+          if (!panel) {
+            panel = document.createElement('main');
+            panel.id = 'startup-diagnostic';
+            panel.dir = 'rtl';
+            panel.style.cssText = 'position:fixed;inset:0;z-index:2147483647;overflow:auto;padding:24px;background:#f8fafc;color:#172033;font:16px system-ui,sans-serif';
+            document.body.appendChild(panel);
+          }
+          panel.innerHTML = '<section style="max-width:640px;margin:8vh auto;padding:22px;border:1px solid #d7dee8;border-radius:16px;background:white"><h2>تعذر تشغيل مدرستي</h2><p>أرسل هذه الرسالة للدعم الفني:</p><pre id="startup-diagnostic-message" dir="ltr" style="white-space:pre-wrap;overflow-wrap:anywhere;color:#9b1c1c"></pre></section>';
+          panel.querySelector('#startup-diagnostic-message').textContent = message;
+        }
+        window.addEventListener('error', function (event) {
+          var target = event.target;
+          if (target && target !== window) {
+            reportStartupFailure('تعذر تحميل مورد: ' + (target.src || target.href || target.tagName));
+          } else {
+            reportStartupFailure((event.message || 'JavaScript error') + (event.filename ? '\\n' + event.filename + ':' + event.lineno + ':' + event.colno : ''));
+          }
+        }, true);
+        window.addEventListener('unhandledrejection', function (event) {
+          reportStartupFailure('Unhandled promise rejection: ' + String(event.reason && event.reason.stack || event.reason || 'unknown'));
+        });
+        window.setTimeout(function () {
+          var root = document.getElementById('app');
+          if (root && !root.firstElementChild) {
+            reportStartupFailure('انتهت مهلة بدء التشغيل دون عرض الواجهة. تحقق من تحميل ملف JavaScript الرئيسي وملفات التطبيق.');
+          }
+        }, 12000);
+      })();
+    </script>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
