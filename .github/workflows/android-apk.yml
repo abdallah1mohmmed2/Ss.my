@@ -1,9 +1,13 @@
 name: Build Android APK
 
 on:
-  # Deliberately manual: avoid repeated builds on every source change while
-  # dependencies and the Android packaging path are being validated.
-  workflow_dispatch:
+  # Run only when this workflow definition changes; ordinary app commits do
+  # not start another APK build during the audit/fix cycle.
+  push:
+    branches:
+      - feature/android-apk-capacitor
+    paths:
+      - '.github/workflows/android-apk.yml'
 
 permissions:
   contents: read
