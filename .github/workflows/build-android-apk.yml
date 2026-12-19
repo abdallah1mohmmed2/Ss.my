@@ -41,6 +41,32 @@ jobs:
         run: |
           npm install --no-save @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           npx cap add android
+          mkdir -p android/app
+          cp google-services.json android/app/google-services.json
+          # Enable the optional Google SDK in the Capacitor Firebase Authentication plugin.
+          if ! grep -q 'rgcfaIncludeGoogle' android/variables.gradle; then
+            sed -i '/ext {/a\\    rgcfaIncludeGoogle = true' android/variables.gradle
+          fi
+          # Apply Google's Services Gradle plugin so google-services.json is processed.
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path("android/build.gradle")
+          app = Path("android/app/build.gradle")
+          root_text = root.read_text()
+          if "com.google.gms.google-services" not in root_text:
+              if "plugins {" in root_text:
+                  root_text = root_text.replace("plugins {", "plugins {\\n    id 'com.google.gms.google-services' version '4.4.4' apply false", 1)
+              else:
+                  root_text = "buildscript {\\n    dependencies { classpath 'com.google.gms:google-services:4.4.4' }\\n}\\n" + root_text
+              root.write_text(root_text)
+          app_text = app.read_text()
+          if "com.google.gms.google-services" not in app_text:
+              if "plugins {" in app_text:
+                  app_text = app_text.replace("plugins {", "plugins {\\n    id 'com.google.gms.google-services'", 1)
+              else:
+                  app_text += "\\napply plugin: 'com.google.gms.google-services'\\n"
+              app.write_text(app_text)
+          PY
           npx cap sync android
 
       - name: Build Debug APK
@@ -48,6 +74,12 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug
+
+      - name: Report Android debug signing SHA-1
+        working-directory: android
+        run: |
+          ./gradlew signingReport
+          keytool -list -v -keystore "$HOME/.android/debug.keystore" -alias androiddebugkey -storepass android -keypass android | grep -E 'SHA1:|SHA-1:'
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
