@@ -27,12 +27,18 @@ jobs:
       - name: Install project dependencies
         run: npm install --legacy-peer-deps
 
+      - name: Run unit tests
+        run: npm run test
+
+      - name: Type-check project
+        run: npm run lint
+
       - name: Build web app
         run: npm run build
 
       - name: Add Capacitor Android project and sync
         run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           npx cap add android
           npx cap sync android
 

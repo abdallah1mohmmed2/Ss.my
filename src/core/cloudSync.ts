@@ -1378,11 +1378,17 @@ class CloudSyncService {
         recordsPromise,
       ]);
 
-      const fetchedStudents = studentDocs.map(
-        (d) => d.data().data as AppState['students'][number]
-      );
+      // Keep locally pending deletions out of the pulled snapshot until their tombstones
+      // have been uploaded. Otherwise an unchanged remote revision could resurrect them.
+      const pendingStudentDeletes = new Set(meta.pendingDeletedStudentIds);
+      const pendingStaffDeletes = new Set(meta.pendingDeletedStaffIds);
+      const fetchedStudents = studentDocs
+        .map((d) => d.data().data as AppState['students'][number])
+        .filter((student) => !pendingStudentDeletes.has(sanitizeCloudId(student.id, 64)));
       const fetchedStaff = staffDocs
-        ? staffDocs.map((d) => d.data().data as AppState['staff'][number])
+        ? staffDocs
+            .map((d) => d.data().data as AppState['staff'][number])
+            .filter((member) => !pendingStaffDeletes.has(sanitizeCloudId(member.id, 64)))
         : null;
 
       this.isApplyingRemote = true;
@@ -1421,12 +1427,18 @@ class CloudSyncService {
       writeSyncMeta(uid, workspaceId, {
         lastPulledRemoteMs: remoteUpdatedAtMs || Date.now(),
         lastPulledRevision: remoteRevision,
-        localDirty: false,
-        localDirtyAtMs: 0,
+        localDirty:
+          (roleMeta.canWriteStudents && meta.pendingDeletedStudentIds.length > 0) ||
+          (roleMeta.canWriteStaff && meta.pendingDeletedStaffIds.length > 0),
+        localDirtyAtMs:
+          (roleMeta.canWriteStudents && meta.pendingDeletedStudentIds.length > 0) ||
+          (roleMeta.canWriteStaff && meta.pendingDeletedStaffIds.length > 0)
+            ? (meta.localDirtyAtMs || Date.now())
+            : 0,
         lastSyncedStudentIds: studentDocs.map((d) => d.id),
         lastSyncedStaffIds: staffDocs ? staffDocs.map((d) => d.id) : meta.lastSyncedStaffIds,
-        pendingDeletedStudentIds: [],
-        pendingDeletedStaffIds: [],
+        pendingDeletedStudentIds: meta.pendingDeletedStudentIds,
+        pendingDeletedStaffIds: meta.pendingDeletedStaffIds,
         recordChunkCounts: nextChunkCounts,
         cachedRole: activeRole,
         cachedIsOwner: isOwner,
