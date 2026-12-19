@@ -1458,9 +1458,9 @@ function normalizeLoadedClasses(classes: GradeClassRecord[]): GradeClassRecord[]
   });
 }
 
-function loadState(): AppState {
+function loadState(storageKey = STORAGE_KEY): AppState {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(storageKey) : null;
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<AppState>;
       const base = createInitialState();
@@ -1554,7 +1554,8 @@ export const ROLE_META: Record<UserRole, { name: string; label: string }> = {
 type Listener = () => void;
 
 class UnifiedSchoolStore {
-  state: AppState = loadState();
+  private activeStorageKey: string = STORAGE_KEY;
+  state: AppState = loadState(STORAGE_KEY);
   private listeners = new Set<Listener>();
 
   subscribe(fn: Listener): () => void {
@@ -1568,10 +1569,74 @@ class UnifiedSchoolStore {
     return this.listeners.size;
   }
 
+  getActiveStorageKey(): string {
+    return this.activeStorageKey;
+  }
+
+  buildScopeStorageKey(scopeId: string): string {
+    const clean = scopeId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 160);
+    return `school_erp_ws_${clean}_v1`;
+  }
+
+  hasStoredScope(scopeId: string): boolean {
+    try {
+      if (typeof localStorage === 'undefined') return false;
+      return localStorage.getItem(this.buildScopeStorageKey(scopeId)) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  switchStorageScope(scopeId: string | null, opts?: { seedFromLegacy?: boolean; emptyIfNew?: boolean }) {
+    const nextKey = scopeId ? this.buildScopeStorageKey(scopeId) : STORAGE_KEY;
+    if (nextKey === this.activeStorageKey) return;
+
+    // Preserve current scope data before switching — never delete local data
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(this.activeStorageKey, JSON.stringify(this.state));
+      }
+    } catch {
+      // Ignore quota issues
+    }
+
+    this.activeStorageKey = nextKey;
+    const exists = (() => {
+      try {
+        return typeof localStorage !== 'undefined' && localStorage.getItem(nextKey) !== null;
+      } catch {
+        return false;
+      }
+    })();
+
+    if (exists) {
+      this.state = loadState(nextKey);
+    } else if (opts?.seedFromLegacy && scopeId) {
+      this.state = loadState(STORAGE_KEY);
+    } else if (opts?.emptyIfNew && scopeId) {
+      const fresh = createInitialState();
+      fresh.students = [];
+      fresh.staff = [];
+      fresh.gradebookRows = [];
+      fresh.controlRows = [];
+      fresh.financeAccounts = [];
+      fresh.forensicLogs = [];
+      fresh.archiveDocs = {};
+      fresh.attendance = {};
+      fresh.datedAttendance = {};
+      fresh.studentAcademicHistory = {};
+      fresh.studentBehaviors = {};
+      this.state = fresh;
+    } else {
+      this.state = loadState(STORAGE_KEY);
+    }
+    this.persistAndNotify();
+  }
+
   private persistAndNotify() {
     try {
       if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+        localStorage.setItem(this.activeStorageKey, JSON.stringify(this.state));
       }
     } catch {
       // Ignore quota issues

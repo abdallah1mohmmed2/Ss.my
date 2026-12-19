@@ -497,13 +497,27 @@ service cloud.firestore {
         );
       }
 
-      // Separated Students subcollection
+      // Separated Students subcollection (teachers strictly scoped to assignedGrades)
       match /students/{studentId} {
         allow get: if isValidId(workspaceId) && isValidId(studentId) && (
-          isWorkspaceOwner(workspaceId) || isActiveMember(workspaceId) || isAdmin()
+          isAdmin() ||
+          hasWorkspaceRole(workspaceId, ['principal', 'supervisor', 'accountant', 'secretary']) ||
+          (
+            isActiveMember(workspaceId) &&
+            activeRole(workspaceId) == 'teacher' &&
+            existing().data.grade is string &&
+            existing().data.grade in get(memberPath(workspaceId, request.auth.uid)).data.assignedGrades
+          )
         );
         allow list: if isVerified() && (
-          isWorkspaceOwner(workspaceId) || isActiveMember(workspaceId) || isAdmin()
+          isAdmin() ||
+          hasWorkspaceRole(workspaceId, ['principal', 'supervisor', 'accountant', 'secretary']) ||
+          (
+            isActiveMember(workspaceId) &&
+            activeRole(workspaceId) == 'teacher' &&
+            existing().data.grade is string &&
+            existing().data.grade in get(memberPath(workspaceId, request.auth.uid)).data.assignedGrades
+          )
         );
         allow create: if isVerified() && isValidId(workspaceId) && isValidId(studentId)
           && isValidStudentDoc(incoming())

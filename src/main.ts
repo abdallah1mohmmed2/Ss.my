@@ -11,6 +11,7 @@ import { teacherPortalStore } from './core/teacherPortalStore';
 import type { RouteId } from './core/types';
 import { runViewCleanup } from './core/viewLifecycle';
 import { renderArchiveView } from './views/archiveView';
+import { renderAuthGateView } from './views/authGateView';
 import {
   renderStaffAttendanceView,
   renderStaffTimetableView,
@@ -62,12 +63,68 @@ const TEACHER_ALLOWED_ROUTES: RouteId[] = [
 
 let lastRoute: RouteId | null = null;
 let lastCloudKey = '';
+let conflictActionBusy = false;
+
+function renderSyncConflictBanner(viewportEl: HTMLElement): void {
+  const conflict = cloudSync.snapshot.syncConflict;
+  if (!conflict) return;
+
+  const banner = document.createElement('div');
+  banner.className = 'sync-conflict-banner';
+  banner.setAttribute('role', 'alert');
+  banner.innerHTML = `
+    <div class="sync-conflict-text">
+      <strong>تنبيه مزامنة: توجد نسخة أحدث على السحابة</strong>
+      <span>لديك تعديلات محلية غير مرفوعة وتحديثات أحدث من جهاز آخر. اختر النسخة التي تريد اعتمادها قبل المتابعة.</span>
+    </div>
+    <div class="sync-conflict-actions">
+      <button type="button" class="btn btn-primary auth-gate-btn-compact" id="conflict-keep-local-btn" ${conflictActionBusy ? 'disabled' : ''}>
+        الإبقاء على تعديلاتي ورفعها
+      </button>
+      <button type="button" class="btn btn-secondary auth-gate-btn-compact" id="conflict-use-cloud-btn" ${conflictActionBusy ? 'disabled' : ''}>
+        تحميل النسخة السحابية
+      </button>
+    </div>
+  `;
+
+  viewportEl.prepend(banner);
+
+  banner.querySelector('#conflict-keep-local-btn')?.addEventListener('click', async () => {
+    if (conflictActionBusy) return;
+    conflictActionBusy = true;
+    renderApp();
+    await cloudSync.resolveConflictKeepLocal();
+    conflictActionBusy = false;
+    renderApp();
+  });
+
+  banner.querySelector('#conflict-use-cloud-btn')?.addEventListener('click', async () => {
+    if (conflictActionBusy) return;
+    conflictActionBusy = true;
+    renderApp();
+    await cloudSync.resolveConflictUseCloud();
+    conflictActionBusy = false;
+    renderApp();
+  });
+}
 
 function renderApp() {
   document.documentElement.classList.toggle('dark', store.state.theme === 'dark');
 
-  const isTeacher = teacherPortalStore.isTeacherMode();
   const cloudSnap = cloudSync.snapshot;
+  const appRoot = document.getElementById('app');
+
+  if (cloudSnap.accessState !== 'ready') {
+    runViewCleanup();
+    lastRoute = null;
+    closeModal();
+    if (appRoot) {
+      renderAuthGateView(appRoot);
+    }
+    return;
+  }
+
+  const isTeacher = teacherPortalStore.isTeacherMode();
   const restrictedRole =
     cloudSnap.user && !cloudSnap.isWorkspaceOwner ? cloudSnap.activeRole : null;
   if (
@@ -100,6 +157,7 @@ function renderApp() {
           : VIEW_RENDERERS[store.state.route] || renderTeacherDashboardView
     : VIEW_RENDERERS[store.state.route] || renderDashboardView;
   renderer(viewportEl);
+  renderSyncConflictBanner(viewportEl);
 
   if (routeChanged) {
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -109,6 +167,7 @@ function renderApp() {
 }
 
 document.addEventListener('click', (e) => {
+  if (cloudSync.snapshot.accessState !== 'ready') return;
   const target = e.target as HTMLElement | null;
   const studentTrigger = target?.closest?.('[data-open-student]') as HTMLElement | null;
   if (studentTrigger) {
@@ -130,6 +189,7 @@ document.addEventListener('click', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
+  if (cloudSync.snapshot.accessState !== 'ready') return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     openOmnibox();
@@ -156,6 +216,8 @@ cloudSync.subscribe(() => {
       btn.textContent = 'دخول / السحابة';
     } else if (snap.status === 'syncing') {
       btn.textContent = 'جاري المزامنة...';
+    } else if (snap.status === 'conflict') {
+      btn.textContent = 'تعارض مزامنة';
     } else if (snap.status === 'offline') {
       btn.textContent = 'دون اتصال';
     } else if (snap.pendingUserInvites.length > 0) {
@@ -168,6 +230,12 @@ cloudSync.subscribe(() => {
   }
 
   const nextCloudKey = [
+    snap.accessState,
+    snap.loadingAccess ? '1' : '0',
+    snap.status === 'conflict' ? 'C' : '',
+    snap.syncConflict?.remoteUpdatedAtMs || 0,
+    snap.lastError || '',
+    snap.myMemberships.length,
     snap.user?.uid || '',
     snap.workspaceId || '',
     snap.activeRole || '',

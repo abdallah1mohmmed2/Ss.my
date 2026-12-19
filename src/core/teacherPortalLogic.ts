@@ -163,16 +163,19 @@ export function resolveTeacherIdentity(params: {
 
   const myAssignments = assignments.filter((a) => a.teacherId === staffId);
 
+  const isCloudTeacher = activeMember?.role === 'teacher';
   const gradesFromCloud = activeMember?.assignedGrades?.filter(Boolean) || [];
   const gradesFromAssignments = myAssignments.map((a) => a.section);
   const gradesFromStaff = matchedStaff?.assignedClasses || [];
   const assignedGrades = Array.from(
     new Set(
-      gradesFromCloud.length
+      isCloudTeacher
         ? gradesFromCloud
-        : gradesFromAssignments.length
-          ? gradesFromAssignments
-          : gradesFromStaff
+        : gradesFromCloud.length
+          ? gradesFromCloud
+          : gradesFromAssignments.length
+            ? gradesFromAssignments
+            : gradesFromStaff
     )
   );
 
@@ -207,7 +210,7 @@ export function resolveTeacherIdentity(params: {
     homeroomGrade,
     hasAttendanceDuty,
     allowTermExamEntry,
-    isScoped: assignedGrades.length > 0 || assignedSubjects.length > 0,
+    isScoped: isCloudTeacher || assignedGrades.length > 0 || assignedSubjects.length > 0,
   };
 }
 
@@ -215,7 +218,9 @@ export function getTeacherScopedClasses(
   classes: GradeClassRecord[],
   identity: TeacherIdentity
 ): GradeClassRecord[] {
-  if (!identity.assignedGrades.length) return classes;
+  if (!identity.assignedGrades.length) {
+    return identity.isScoped ? [] : classes;
+  }
   const allowed = new Set(identity.assignedGrades);
   return classes.filter((c) => allowed.has(c.code));
 }
@@ -253,7 +258,9 @@ export function getTeacherScopedStudents(
   identity: TeacherIdentity
 ): StudentRecord[] {
   const active = students.filter((st) => st.status !== 'منقول' && st.status !== 'مستبعد');
-  if (!identity.assignedGrades.length) return active;
+  if (!identity.assignedGrades.length) {
+    return identity.isScoped ? [] : active;
+  }
   const allowed = new Set(identity.assignedGrades);
   return active.filter((st) => allowed.has(st.grade));
 }

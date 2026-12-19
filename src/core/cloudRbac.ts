@@ -457,7 +457,7 @@ export function filterStudentsForMember(
   member: CloudMemberRecord | null
 ): StudentRecord[] {
   if (!member || member.role !== 'teacher') return students;
-  if (!member.assignedGrades.length) return students;
+  if (!member.assignedGrades.length) return [];
   const allowed = new Set(member.assignedGrades);
   return students.filter((s) => allowed.has(s.grade));
 }
@@ -468,9 +468,78 @@ export function filterGradebookRowsForMember<T extends { studentId: string }>(
   member: CloudMemberRecord | null
 ): T[] {
   if (!member || member.role !== 'teacher') return rows;
-  if (!member.assignedGrades.length) return rows;
+  if (!member.assignedGrades.length) return [];
   const allowedStudentIds = new Set(
     filterStudentsForMember(students, member).map((s) => s.id)
   );
   return rows.filter((r) => allowedStudentIds.has(r.studentId));
 }
+
+export type CloudAccessState =
+  | 'loading'
+  | 'signed_out'
+  | 'unverified'
+  | 'pending_invite'
+  | 'suspended'
+  | 'unauthorized'
+  | 'error'
+  | 'ready';
+
+export function resolveCloudAccessState(input: {
+  authReady: boolean;
+  hasUser: boolean;
+  emailVerified: boolean;
+  loadingAccess: boolean;
+  isBootstrapAdmin: boolean;
+  hasOwnedWorkspace: boolean;
+  hasActiveMembership: boolean;
+  hasSuspendedMembership: boolean;
+  hasPendingInvites: boolean;
+  hasPendingUrlInvite: boolean;
+  hasFatalError: boolean;
+}): CloudAccessState {
+  if (!input.authReady) return 'loading';
+  if (!input.hasUser) return 'signed_out';
+  if (!input.emailVerified) return 'unverified';
+  if (input.loadingAccess) return 'loading';
+  if (input.hasActiveMembership || input.hasOwnedWorkspace || input.isBootstrapAdmin) {
+    return 'ready';
+  }
+  if (input.hasPendingInvites || input.hasPendingUrlInvite) {
+    return 'pending_invite';
+  }
+  if (input.hasSuspendedMembership) return 'suspended';
+  if (input.hasFatalError) return 'error';
+  return 'unauthorized';
+}
+
+export function computeDeletedIds(
+  previousSyncedIds: string[],
+  currentLocalIds: string[]
+): string[] {
+  if (!previousSyncedIds.length) return [];
+  // Safety guard: never auto-delete the entire cloud collection from an empty local array
+  if (!currentLocalIds.length) return [];
+  const currentSet = new Set(currentLocalIds);
+  return previousSyncedIds.filter((id) => !currentSet.has(id));
+}
+
+export function chunkArray<T>(items: T[], chunkSize: number): T[][] {
+  if (chunkSize <= 0) return [items];
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    out.push(items.slice(i, i + chunkSize));
+  }
+  return out;
+}
+
+export function hasSyncConflict(input: {
+  localDirty: boolean;
+  lastPulledRemoteMs: number;
+  remoteUpdatedAtMs: number;
+}): boolean {
+  if (!input.localDirty) return false;
+  if (!input.remoteUpdatedAtMs) return false;
+  return input.remoteUpdatedAtMs > input.lastPulledRemoteMs;
+}
+

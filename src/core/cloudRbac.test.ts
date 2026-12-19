@@ -5,12 +5,16 @@ import {
   buildInviteId,
   buildInviteJoinUrl,
   canAccessRouteForCloudRole,
+  chunkArray,
   cloudRoleToAppRole,
+  computeDeletedIds,
   filterGradebookRowsForMember,
   filterStudentsForMember,
   getReadableRecordKeys,
   getWritableRecordKeys,
+  hasSyncConflict,
   parseInviteCode,
+  resolveCloudAccessState,
   validateInvitePayload,
   type CloudMemberRecord,
 } from './cloudRbac';
@@ -122,7 +126,7 @@ test('validates invite payloads and rejects malformed emails or short names', ()
   assert.deepEqual(ok.grades, ['2/ث - أ', '3/ث - ب']);
 });
 
-test('scopes students and gradebook rows to assigned classes for teachers only', () => {
+test('scopes students and gradebook rows to assigned classes and fails closed for unassigned teachers', () => {
   const students = [
     makeStudent('1', '2/ث - أ'),
     makeStudent('2', '2/ث - ب'),
@@ -138,11 +142,25 @@ test('scopes students and gradebook rows to assigned classes for teachers only',
     assignedGrades: ['2/ث - أ'],
     assignedSubjects: ['الرياضيات'],
   };
+  const unassignedTeacher: CloudMemberRecord = {
+    ...teacher,
+    uid: 'u_t2',
+    assignedGrades: [],
+  };
   const principal: CloudMemberRecord = { ...teacher, role: 'principal' };
 
   assert.deepEqual(
     filterStudentsForMember(students, teacher).map((s) => s.id),
     ['1']
+  );
+  assert.deepEqual(filterStudentsForMember(students, unassignedTeacher), []);
+  assert.deepEqual(
+    filterGradebookRowsForMember(
+      [{ studentId: '1' }, { studentId: '2' }, { studentId: '3' }],
+      students,
+      unassignedTeacher
+    ),
+    []
   );
   assert.deepEqual(
     filterStudentsForMember(students, principal).map((s) => s.id),
@@ -155,5 +173,60 @@ test('scopes students and gradebook rows to assigned classes for teachers only',
       teacher
     ),
     [{ studentId: '1' }]
+  );
+});
+
+test('resolves mandatory cloud access states accurately', () => {
+  const base = {
+    authReady: true,
+    hasUser: true,
+    emailVerified: true,
+    loadingAccess: false,
+    isBootstrapAdmin: false,
+    hasOwnedWorkspace: false,
+    hasActiveMembership: false,
+    hasSuspendedMembership: false,
+    hasPendingInvites: false,
+    hasPendingUrlInvite: false,
+    hasFatalError: false,
+  };
+
+  assert.equal(resolveCloudAccessState({ ...base, authReady: false }), 'loading');
+  assert.equal(resolveCloudAccessState({ ...base, hasUser: false }), 'signed_out');
+  assert.equal(resolveCloudAccessState({ ...base, emailVerified: false }), 'unverified');
+  assert.equal(resolveCloudAccessState({ ...base, loadingAccess: true }), 'loading');
+  assert.equal(resolveCloudAccessState({ ...base, isBootstrapAdmin: true }), 'ready');
+  assert.equal(resolveCloudAccessState({ ...base, hasOwnedWorkspace: true }), 'ready');
+  assert.equal(resolveCloudAccessState({ ...base, hasActiveMembership: true }), 'ready');
+  assert.equal(resolveCloudAccessState({ ...base, hasPendingInvites: true }), 'pending_invite');
+  assert.equal(resolveCloudAccessState({ ...base, hasPendingUrlInvite: true }), 'pending_invite');
+  assert.equal(resolveCloudAccessState({ ...base, hasSuspendedMembership: true }), 'suspended');
+  assert.equal(resolveCloudAccessState({ ...base, hasFatalError: true }), 'error');
+  assert.equal(resolveCloudAccessState(base), 'unauthorized');
+});
+
+test('computes safe deletions, chunks batches, and detects sync conflicts', () => {
+  assert.deepEqual(computeDeletedIds(['a', 'b', 'c'], ['a', 'c']), ['b']);
+  assert.deepEqual(computeDeletedIds([], ['a', 'b']), []);
+  assert.deepEqual(computeDeletedIds(['a', 'b'], []), []);
+
+  assert.deepEqual(chunkArray([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+  assert.deepEqual(chunkArray([1, 2], 0), [[1, 2]]);
+
+  assert.equal(
+    hasSyncConflict({ localDirty: false, lastPulledRemoteMs: 100, remoteUpdatedAtMs: 200 }),
+    false
+  );
+  assert.equal(
+    hasSyncConflict({ localDirty: true, lastPulledRemoteMs: 200, remoteUpdatedAtMs: 200 }),
+    false
+  );
+  assert.equal(
+    hasSyncConflict({ localDirty: true, lastPulledRemoteMs: 100, remoteUpdatedAtMs: 0 }),
+    false
+  );
+  assert.equal(
+    hasSyncConflict({ localDirty: true, lastPulledRemoteMs: 100, remoteUpdatedAtMs: 250 }),
+    true
   );
 });
