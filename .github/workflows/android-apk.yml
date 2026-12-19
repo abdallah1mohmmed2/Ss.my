@@ -2,6 +2,7 @@ name: Build Android APK
 
 on:
   # Manual during the audit/fix cycle; app commits never trigger repeated builds.
+  # This branch-only workflow-file update also provides a safe initial trigger.
   workflow_dispatch:
   push:
     branches:
