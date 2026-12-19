@@ -106,6 +106,7 @@ jobs:
           p.write_text(s)
           print("Keystore exists:", keystore.is_file(), "bytes:", keystore.stat().st_size)
           print("App Gradle signing config appended and linked to release build type.")
+          print("Permanent release signing preparation completed.")
           PY
             echo "configured=true" >> "$GITHUB_OUTPUT"
             echo "Permanent signing configured."
