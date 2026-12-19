@@ -77,9 +77,7 @@ jobs:
 
       - name: Report Android debug signing SHA-1
         working-directory: android
-        run: |
-          ./gradlew signingReport
-          keytool -list -v -keystore "$HOME/.android/debug.keystore" -alias androiddebugkey -storepass android -keypass android | grep -E 'SHA1:|SHA-1:'
+        run: ./gradlew signingReport
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
