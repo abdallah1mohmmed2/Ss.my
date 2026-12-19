@@ -79,33 +79,33 @@ jobs:
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/madrasati-release.jks
             python3 - <<'PY'
           from pathlib import Path
-          import re
           p = Path("android/app/build.gradle")
+          keystore = (p.parent / "madrasati-release.jks").resolve()
+          if not keystore.is_file() or keystore.stat().st_size == 0:
+              raise SystemExit("Permanent keystore is missing or empty")
           s = p.read_text()
-          signing = """
+          s += f'''
+          
+          // Explicitly configure release signing after the Capacitor Android template.
+          android {
               signingConfigs {
                   release {
-                      storeFile new File(projectDir, "madrasati-release.jks")
+                      storeFile file("{keystore}")
                       storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
                       keyAlias System.getenv("ANDROID_KEY_ALIAS")
                       keyPassword System.getenv("ANDROID_KEY_PASSWORD")
                   }
               }
-          """
-          s = s.replace("android {", "android {\n" + signing, 1)
-          pattern = r"(buildTypes\s*\{\s*release\s*\{)"
-          if re.search(pattern, s):
-              s = re.sub(pattern, r"\1\n            signingConfig signingConfigs.release", s, count=1)
-          else:
-              s = s.rsplit("}", 1)[0] + """
               buildTypes {
                   release {
                       signingConfig signingConfigs.release
-                      minifyEnabled false
                   }
               }
-          }\n"""
+          }
+          '''
           p.write_text(s)
+          print("Keystore exists:", keystore.is_file(), "bytes:", keystore.stat().st_size)
+          print("App Gradle signing config appended and linked to release build type.")
           PY
             echo "configured=true" >> "$GITHUB_OUTPUT"
             echo "Permanent signing configured."
