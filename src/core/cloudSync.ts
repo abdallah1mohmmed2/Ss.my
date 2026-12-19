@@ -1,6 +1,7 @@
 import {
   onAuthStateChanged,
   signInWithPopup,
+  signInWithCredential,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -54,6 +55,9 @@ import {
   type MemberIndexRecord,
   type RecordShardPayload,
 } from './cloudRbac';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
+import { GoogleAuthProvider } from 'firebase/auth';
 import { auth, db, googleProvider } from './firebase';
 import { store, type AppState } from './store';
 
@@ -830,10 +834,27 @@ class CloudSyncService {
 
   async signInWithGoogle(): Promise<{ ok: boolean; error?: string }> {
     try {
-      await signInWithPopup(auth, googleProvider);
+      if (Capacitor.isNativePlatform()) {
+        // Use the Android native Google account picker, then exchange its ID token
+        // with the Firebase JS SDK so Firestore and the existing auth-state listener
+        // continue to use the same Firebase Auth session.
+        const result = await FirebaseAuthentication.signInWithGoogle({ skipNativeAuth: true });
+        const idToken = result.credential?.idToken;
+        if (!idToken) {
+          throw new Error('لم يرجع تسجيل Google رمز الهوية. تحقق من إعداد SHA-1 في Firebase.');
+        }
+        const credential = GoogleAuthProvider.credential(idToken);
+        await signInWithCredential(auth, credential);
+      } else {
+        // Keep the existing browser flow unchanged for the web application.
+        await signInWithPopup(auth, googleProvider);
+      }
       return { ok: true };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'تعذر تسجيل الدخول بحساب Google';
+      const raw = err instanceof Error ? err.message : String(err);
+      const msg = raw.includes('SIGN_IN_CANCELED')
+        ? 'تم إلغاء تسجيل الدخول'
+        : raw || 'تعذر تسجيل الدخول بحساب Google';
       this.snapshot.status = 'error';
       this.snapshot.lastError = msg;
       this.emit();
