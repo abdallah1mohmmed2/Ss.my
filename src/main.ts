@@ -205,9 +205,39 @@ document.addEventListener('keydown', (e) => {
 store.subscribe(renderApp);
 cloudSync.init();
 pwa.init();
-if (typeof window !== 'undefined') {
+
+// A native Capacitor WebView must use the APK's bundled assets directly.
+// Registering the PWA service worker inside the Android WebView can leave
+// the local https://localhost origin serving a stale or incomplete shell.
+const capacitorWindow = window as Window & {
+  Capacitor?: { isNativePlatform?: () => boolean };
+};
+const isNativeCapacitorApp = Boolean(capacitorWindow.Capacitor?.isNativePlatform?.());
+if (typeof window !== 'undefined' && !isNativeCapacitorApp) {
   registerSW({ immediate: true });
 }
+
+// Keep startup failures visible instead of silently presenting a blank screen.
+function showStartupFailure(message: string): void {
+  const appRoot = document.getElementById('app');
+  if (!appRoot) return;
+  appRoot.innerHTML = `
+    <main dir="rtl" style="min-height:100vh;display:grid;place-items:center;padding:24px;background:#f8fafc;color:#172033;font-family:system-ui,sans-serif">
+      <section style="max-width:560px;width:100%;padding:24px;border:1px solid #d7dee8;border-radius:16px;background:#fff">
+        <h1 style="margin:0 0 12px;font-size:22px">تعذر تشغيل مدرستي</h1>
+        <p style="margin:0 0 12px">حدث خطأ أثناء بدء التطبيق. أرسل نص الخطأ للدعم الفني.</p>
+        <pre dir="ltr" style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:#9b1c1c">${message.replace(/[&<>"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[char] || char))}</pre>
+      </section>
+    </main>
+  `;
+}
+window.addEventListener('error', (event) => {
+  showStartupFailure(event.message || 'Unknown JavaScript error');
+});
+window.addEventListener('unhandledrejection', (event) => {
+  const reason = event.reason;
+  showStartupFailure(reason instanceof Error ? reason.message : String(reason ?? 'Unhandled promise rejection'));
+});
 cloudSync.subscribe(() => {
   const snap = cloudSync.snapshot;
   const btn = document.getElementById('topbar-cloud-label');

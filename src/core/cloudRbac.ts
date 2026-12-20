@@ -771,3 +771,12 @@ export function isRetryableSyncError(error: unknown): boolean {
 }
 
 
+
+export function filterPendingDeletedRecords<T extends { id: string }>(
+  records: T[],
+  pendingDeletedIds: string[]
+): T[] {
+  if (pendingDeletedIds.length === 0) return records;
+  const pending = new Set(pendingDeletedIds);
+  return records.filter((record) => !pending.has(record.id));
+}

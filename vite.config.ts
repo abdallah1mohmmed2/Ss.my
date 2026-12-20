@@ -11,6 +11,10 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
+        // Disable automatic PWA service-worker injection. Native Capacitor Android
+        // must not register the web service worker; the browser registers it explicitly
+        // from src/main.ts only when it is not running inside the native app.
+        injectRegister: null,
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
@@ -97,6 +101,12 @@ export default defineConfig(() => {
         },
       },
     ],
+    // Emit syntax supported by older Android System WebView versions.
+    // The previous default build target could leave newer operators in the bundle,
+    // causing a parse-time SyntaxError before the app's startup handlers execute.
+    build: {
+      target: 'es2017',
+    },
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
@@ -109,7 +119,11 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
+      // AI Studio development server binding and dynamic preview host support.
+      host: '0.0.0.0',
+      port: 3000,
+      allowedHosts: true as const,
+      // HMR is disabled in AI Studio via DISABLE_HMR env VAR.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.

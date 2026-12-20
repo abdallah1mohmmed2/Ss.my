@@ -1,10 +1,11 @@
-name: Build Android APK
+name: Build Android APK (Permanent Signing Verification)
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
+      - fix/android-sync-security-audit-2026-12-19
 
 jobs:
   build-apk:
@@ -16,7 +17,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24.12.0'
 
       - name: Setup Java JDK 21
         uses: actions/setup-java@v4
@@ -27,24 +28,113 @@ jobs:
       - name: Install project dependencies
         run: npm install --legacy-peer-deps
 
+      - name: Run unit tests
+        run: npm run test
+
+      - name: Type-check project
+        run: npm run lint
+
       - name: Build web app
         run: npm run build
 
       - name: Add Capacitor Android project and sync
         run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           npx cap add android
+          mkdir -p android/app
+          cp google-services.json android/app/google-services.json
+          if ! grep -q 'rgcfaIncludeGoogle' android/variables.gradle; then
+            sed -i '/ext {/a\    rgcfaIncludeGoogle = true' android/variables.gradle
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path("android/build.gradle")
+          app = Path("android/app/build.gradle")
+          root_text = root.read_text()
+          if "com.google.gms.google-services" not in root_text:
+              if "plugins {" in root_text:
+                  root_text = root_text.replace("plugins {", "plugins {\n    id 'com.google.gms.google-services' version '4.4.4' apply false", 1)
+              else:
+                  root_text = "buildscript {\n    dependencies { classpath 'com.google.gms:google-services:4.4.4' }\n}\n" + root_text
+              root.write_text(root_text)
+          app_text = app.read_text()
+          if "com.google.gms.google-services" not in app_text:
+              if "plugins {" in app_text:
+                  app_text = app_text.replace("plugins {", "plugins {\n    id 'com.google.gms.google-services'", 1)
+              else:
+                  app_text += "\napply plugin: 'com.google.gms.google-services'\n"
+              app.write_text(app_text)
+          PY
           npx cap sync android
 
+      - name: Prepare permanent Android signing key
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/madrasati-release.jks
+            test -s android/app/madrasati-release.jks
+            keytool -list -keystore android/app/madrasati-release.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "Permanent keystore decoded and validated. Gradle release DSL will remain untouched; APK will be signed explicitly after packaging."
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Permanent signing secrets are not configured yet; building a debug APK."
+          fi
+
+      - name: Build and sign Release APK
+        if: steps.signing.outputs.configured == 'true'
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+          unsigned_apk=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*unsigned*.apk' -print -quit)
+          if [ -z "$unsigned_apk" ]; then
+            unsigned_apk=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' ! -name '*signed*.apk' -print -quit)
+          fi
+          test -n "$unsigned_apk" && test -s "$unsigned_apk"
+          apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print | sort -V | tail -n 1)
+          test -x "$apksigner"
+          signed_apk="app/build/outputs/apk/release/app-release.apk"
+          "$apksigner" sign --ks app/madrasati-release.jks --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD --out "$signed_apk" "$unsigned_apk"
+          "$apksigner" verify --verbose --print-certs "$signed_apk"
+          test -s "$signed_apk"
+
       - name: Build Debug APK
+        if: steps.signing.outputs.configured != 'true'
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          for attempt in 1 2 3; do
+            ./gradlew assembleDebug --no-daemon && exit 0
+            echo "Gradle attempt $attempt failed; retrying after Maven rate-limit backoff."
+            sleep $((attempt * 20))
+          done
+          exit 1
+
+      - name: Report permanent signing fingerprints
+        if: steps.signing.outputs.configured == 'true'
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          keytool -list -v -keystore app/madrasati-release.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" | grep -E 'SHA1:|SHA256:'
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: madrasati-android-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: madrasati-android-apk
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
           retention-days: 30

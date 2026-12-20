@@ -14,6 +14,7 @@ import {
   encodeRecordForStorage,
   estimateUtf8Bytes,
   filterGradebookRowsForMember,
+  filterPendingDeletedRecords,
   filterStudentsForMember,
   getReadableRecordKeys,
   getWritableRecordKeys,
@@ -48,6 +49,15 @@ function makeStudent(id: string, grade: string): StudentRecord {
     missingDocs: 0,
   } as unknown as StudentRecord;
 }
+
+test('preserves pending local deletions when filtering a remote snapshot', () => {
+  const remote = [{ id: 'student-1' }, { id: 'student-2' }, { id: 'student-3' }];
+  assert.deepEqual(filterPendingDeletedRecords(remote, ['student-2']), [
+    { id: 'student-1' },
+    { id: 'student-3' },
+  ]);
+  assert.deepEqual(filterPendingDeletedRecords(remote, []), remote);
+});
 
 test('enforces strict route isolation by cloud role', () => {
   assert.equal(canAccessRouteForCloudRole('principal', 'audit'), true);
